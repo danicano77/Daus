@@ -113,21 +113,30 @@ class Dice3DManager {
         this.canvasContainer = canvasContainer;
     }
 
-    // Altura (en unidades del mundo) visible de la mesa en la vista ortográfica.
-    // Equivale al encuadre que tenía la cámara perspectiva anterior.
-    ALTURA_VISTA_ORTOGRAFICA = 25;
+    // Altura (en unidades del mundo) visible de la mesa a nivel del suelo.
+    ALTURA_VISTA = 25;
 
     crearEscena() {
         this.scene = new THREE.Scene();
 
-        // Cámara ortográfica 100% cenital: todos los rayos son paralelos, así
-        // que no hay ninguna distorsión perspectiva, los dados mantienen el
-        // mismo tamaño en toda la pantalla y solo se ve su cara superior.
-        this.camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 1000);
-        this.camera.up.set(0, 0, -1); // "arriba" en pantalla = -Z, igual que antes
-        this.camera.position.set(0, 100, 0);
+        // Cámara perspectiva centrada, igual que Dice So Nice: eje óptico
+        // perfectamente vertical sobre el centro de la mesa (0, 0, 0) y FOV
+        // reducido (20°). El punto de fuga queda en el centro de la pantalla,
+        // así no hay sesgo hacia arriba y la perspectiva es muy suave: los
+        // dados en el suelo mantienen el mismo tamaño en toda la mesa y solo
+        // crecen ligeramente mientras caen desde el aire.
+        const FOV = 20;
+        const alturaCamara = (this.ALTURA_VISTA / 2) / Math.tan(THREE.MathUtils.degToRad(FOV / 2));
+
+        this.camera = new THREE.PerspectiveCamera(
+            FOV,
+            window.innerWidth / window.innerHeight,
+            0.1,
+            alturaCamara * 2
+        );
+        this.camera.up.set(0, 0, -1); // "arriba" en pantalla = -Z (vista vertical no ambigua)
+        this.camera.position.set(0, alturaCamara, 0);
         this.camera.lookAt(0, 0, 0);
-        this.actualizarFrustum();
 
         this.renderer = new THREE.WebGLRenderer({
             alpha: true,
@@ -180,24 +189,11 @@ class Dice3DManager {
         window.addEventListener("keydown", this._boundKeyDown);
     }
 
-    // En una cámara ortográfica el encuadre se controla con los límites del
-    // frustum, no con el FOV: hay que recalcularlos al crear y al redimensionar.
-    actualizarFrustum() {
-        const aspect = window.innerWidth / window.innerHeight;
-        const medioAlto = this.ALTURA_VISTA_ORTOGRAFICA / 2;
-        const medioAncho = medioAlto * aspect;
-
-        this.camera.left = -medioAncho;
-        this.camera.right = medioAncho;
-        this.camera.top = medioAlto;
-        this.camera.bottom = -medioAlto;
-        this.camera.updateProjectionMatrix();
-    }
-
     onResize() {
         if (!this.camera || !this.renderer) return;
 
-        this.actualizarFrustum();
+        this.camera.aspect = window.innerWidth / window.innerHeight;
+        this.camera.updateProjectionMatrix();
         this.renderer.setSize(window.innerWidth, window.innerHeight);
     }
 

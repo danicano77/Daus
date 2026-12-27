@@ -1,7 +1,7 @@
 import * as THREE from "https://unpkg.com/three@0.128.0/build/three.module.js";
 import * as CANNON from "https://unpkg.com/cannon-es@0.19.0/dist/cannon-es.js";
 
-const MODULE_ID = "dados-persistentes-3d";
+const MODULE_ID = "daus";
 const SOCKET_NAME = `module.${MODULE_ID}`;
 const DEBUG = true;
 
@@ -94,11 +94,11 @@ class Dice3DManager {
     }
 
     crearContenedor() {
-        let canvasContainer = document.getElementById("dados-3d-canvas-container");
+        let canvasContainer = document.getElementById("daus-3d-canvas-container");
 
         if (!canvasContainer) {
             canvasContainer = document.createElement("div");
-            canvasContainer.id = "dados-3d-canvas-container";
+            canvasContainer.id = "daus-3d-canvas-container";
             canvasContainer.style.position = "fixed";
             canvasContainer.style.inset = "0";
             canvasContainer.style.pointerEvents = "none";
@@ -1052,12 +1052,12 @@ Hooks.once("ready", () => {
 
     globalDice3DManagerInstance = new Dice3DManager();
 
-    window.Dados3D = {
+    window.Daus3D = {
         manager: globalDice3DManagerInstance,
         test: (resultados = [1, 3, 6], propietarioId = game.user?.id) =>
             globalDice3DManagerInstance?.procesarNuevaTirada(resultados, propietarioId),
         clear: () => globalDice3DManagerInstance?.limpiarPantalla()
     };
 
-    debugLog("API de depuración expuesta en window.Dados3D");
+    debugLog("API de depuración expuesta en window.Daus3D");
 });

@@ -1,8 +1,8 @@
 {
-  "id": "dados-persistentes-3d",
-  "title": "Dados Persistentes 3D",
-  "description": "Módulo de dados 3D persistentes para Foundry VTT v14",
-  "version": "1.0.1",
+  "id": "daus",
+  "title": "Daus",
+  "description": "Daus 3D persistents per a Foundry VTT v14",
+  "version": "1.1.0",
   "authors": [
     {
       "name": "Dani Cano"
@@ -20,6 +20,6 @@
   ],
   "socket": true,
   "manifest": "https://github.com/danicano77/Daus/releases/latest/download/module.json",
-  "download": "https://github.com/danicano77/Daus/releases/download/v1.0.1/dados-persistentes-3d.zip",
+  "download": "https://github.com/danicano77/Daus/releases/download/v1.1.0/daus.zip",
   "url": "https://github.com/danicano77/Daus"
 }

@@ -2,7 +2,7 @@
  * Estilos para el Sistema de Dados 3D Persistentes
  */
 
-#dados-3d-canvas-container {
+#daus-3d-canvas-container {
     position: fixed;
     top: 0;
     left: 0;
@@ -20,7 +20,7 @@
     background: transparent;
 }
 
-#dados-3d-canvas-container canvas {
+#daus-3d-canvas-container canvas {
     width: 100%;
     height: 100%;
     display: block;
@@ -35,11 +35,11 @@
  * Activaremos los eventos de puntero dinámicamente mediante JavaScript 
  * solo en el Canvas cuando se detecte un click sobre un dado válido.
  */
-#dados-3d-canvas-container.interactivo canvas {
+#daus-3d-canvas-container.interactivo canvas {
     pointer-events: auto;
     cursor: grab;
 }
 
-#dados-3d-canvas-container.interactivo canvas:active {
+#daus-3d-canvas-container.interactivo canvas:active {
     cursor: grabbing;
 }

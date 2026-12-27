@@ -1,0 +1,1063 @@
+import * as THREE from "https://unpkg.com/three@0.128.0/build/three.module.js";
+import * as CANNON from "https://unpkg.com/cannon-es@0.19.0/dist/cannon-es.js";
+
+const MODULE_ID = "dados-persistentes-3d";
+const SOCKET_NAME = `module.${MODULE_ID}`;
+const DEBUG = true;
+
+function debugLog(...args) {
+    if (DEBUG) console.log(`[${MODULE_ID}]`, ...args);
+}
+
+class Dice3DManager {
+    constructor() {
+        this.scene = null;
+        this.camera = null;
+        this.renderer = null;
+        this.canvasContainer = null;
+
+        this.tiradasActivas = [];
+
+        // Contador de tiradas, usado para rotar cíclicamente la zona de la
+        // mesa donde se agrupa cada tirada nueva (evita que todas caigan
+        // siempre en el mismo sitio y se mezclen entre sí).
+        this._contadorTiradas = 0;
+        this.ZONAS_MESA = [
+            { nombre: "abajo-derecha", x: 10, z: 6.5 },
+            { nombre: "arriba-izquierda", x: -10, z: -6.5 },
+            { nombre: "abajo-izquierda", x: -10, z: 6.5 },
+            { nombre: "arriba-derecha", x: 10, z: -6.5 },
+            { nombre: "centro", x: 0, z: 0 }
+        ];
+
+        // Mundo físico (cannon-es) para la animación de caída.
+        this.mundoFisico = null;
+        this.dadosEnCaida = new Map(); // diceId -> { mesh, body, asentado, esLocal }
+        this.UMBRAL_VELOCIDAD_ASENTADO = 0.15;
+        this.UMBRAL_ANGULAR_ASENTADO = 0.15;
+
+        this.raycaster = new THREE.Raycaster();
+        this.mouse = new THREE.Vector2();
+        this.dadoSeleccionado = null;
+        this.planoArrastre = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+        this.interseccionPlano = new THREE.Vector3();
+
+        this._boundResize = this.onResize.bind(this);
+        this._boundMouseDown = this.onMouseDown.bind(this);
+        this._boundMouseMove = this.onMouseMove.bind(this);
+        this._boundMouseUp = this.onMouseUp.bind(this);
+        this._boundKeyDown = this.onKeyDown.bind(this);
+
+        this.init();
+    }
+
+    init() {
+        this.crearContenedor();
+        this.crearEscena();
+        this.crearMundoFisico();
+        this.registrarEventos();
+        this.animate();
+        debugLog("Dice3DManager inicializado");
+    }
+
+    crearMundoFisico() {
+        this.mundoFisico = new CANNON.World({
+            gravity: new CANNON.Vec3(0, -55, 0)
+        });
+        this.mundoFisico.broadphase = new CANNON.SAPBroadphase(this.mundoFisico);
+        this.mundoFisico.allowSleep = false;
+
+        const materialSuelo = new CANNON.Material("suelo");
+        const materialDado = new CANNON.Material("dado");
+
+        // Fricción y restitución (bote) entre dado y suelo, y entre dados entre sí.
+        this.mundoFisico.addContactMaterial(new CANNON.ContactMaterial(
+            materialSuelo, materialDado,
+            { friction: 0.4, restitution: 0.35 }
+        ));
+        this.mundoFisico.addContactMaterial(new CANNON.ContactMaterial(
+            materialDado, materialDado,
+            { friction: 0.3, restitution: 0.4 }
+        ));
+
+        this.materialFisicoSuelo = materialSuelo;
+        this.materialFisicoDado = materialDado;
+
+        const cuerpoSuelo = new CANNON.Body({
+            type: CANNON.Body.STATIC,
+            shape: new CANNON.Plane(),
+            material: materialSuelo
+        });
+        cuerpoSuelo.quaternion.setFromEuler(-Math.PI / 2, 0, 0);
+        cuerpoSuelo.position.set(0, 0, 0);
+        this.mundoFisico.addBody(cuerpoSuelo);
+    }
+
+    crearContenedor() {
+        let canvasContainer = document.getElementById("dados-3d-canvas-container");
+
+        if (!canvasContainer) {
+            canvasContainer = document.createElement("div");
+            canvasContainer.id = "dados-3d-canvas-container";
+            canvasContainer.style.position = "fixed";
+            canvasContainer.style.inset = "0";
+            canvasContainer.style.pointerEvents = "none";
+            // z-index elevado para asegurar que quede por encima de la UI de Foundry
+            // (el chat, sidebar, etc. suelen rondar 70-100; usamos un valor más alto)
+            canvasContainer.style.zIndex = "9999";
+            document.body.appendChild(canvasContainer);
+        } else {
+            canvasContainer.innerHTML = "";
+        }
+
+        this.canvasContainer = canvasContainer;
+    }
+
+    // Altura (en unidades del mundo) visible de la mesa en la vista ortográfica.
+    // Equivale al encuadre que tenía la cámara perspectiva anterior.
+    ALTURA_VISTA_ORTOGRAFICA = 25;
+
+    crearEscena() {
+        this.scene = new THREE.Scene();
+
+        // Cámara ortográfica 100% cenital: todos los rayos son paralelos, así
+        // que no hay ninguna distorsión perspectiva, los dados mantienen el
+        // mismo tamaño en toda la pantalla y solo se ve su cara superior.
+        this.camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 1000);
+        this.camera.up.set(0, 0, -1); // "arriba" en pantalla = -Z, igual que antes
+        this.camera.position.set(0, 100, 0);
+        this.camera.lookAt(0, 0, 0);
+        this.actualizarFrustum();
+
+        this.renderer = new THREE.WebGLRenderer({
+            alpha: true,
+            antialias: true
+        });
+
+        this.renderer.setSize(window.innerWidth, window.innerHeight);
+        this.renderer.setPixelRatio(window.devicePixelRatio || 1);
+        this.renderer.domElement.style.pointerEvents = "none";
+        this.renderer.domElement.style.display = "block";
+
+        this.canvasContainer.appendChild(this.renderer.domElement);
+
+        // Iluminación tipo "estudio de producto": ambiental suave de base,
+        // luz principal (key light) que da volumen, y luz de relleno (fill light)
+        // tenue desde el lado opuesto para suavizar sombras sin aplanar la escena.
+        const ambientLight = new THREE.AmbientLight(0xffffff, 0.55);
+        this.scene.add(ambientLight);
+
+        const keyLight = new THREE.DirectionalLight(0xffffff, 0.85);
+        keyLight.position.set(10, 30, 15);
+        this.scene.add(keyLight);
+
+        const fillLight = new THREE.DirectionalLight(0xddeeff, 0.3);
+        fillLight.position.set(-12, 18, -10);
+        this.scene.add(fillLight);
+    }
+
+    registrarEventos() {
+        window.addEventListener("resize", this._boundResize);
+
+        // IMPORTANTE: PIXI (el motor de canvas de Foundry) escucha eventos
+        // "pointer*" (pointerdown/pointermove/pointerup), no "mouse*". El
+        // navegador dispara primero los eventos pointer y DESPUÉS, por
+        // compatibilidad, los mouse equivalentes. Si solo escuchamos mouse*,
+        // PIXI ya habrá procesado el pointer* (iniciando drag de token,
+        // medición de regla, etc.) antes de que nuestro código se ejecute,
+        // sin importar fases de captura. Por eso escuchamos pointer* en
+        // captura: así nos garantizamos ir SIEMPRE antes que PIXI.
+        window.addEventListener("pointerdown", this._boundMouseDown, { capture: true });
+        window.addEventListener("pointermove", this._boundMouseMove, { capture: true });
+        window.addEventListener("pointerup", this._boundMouseUp, { capture: true });
+
+        // Mantenemos también mouse* como respaldo (algunos navegadores o
+        // dispositivos antiguos podrían no disparar pointer events).
+        window.addEventListener("mousedown", this._boundMouseDown, { capture: true });
+        window.addEventListener("mousemove", this._boundMouseMove, { capture: true });
+        window.addEventListener("mouseup", this._boundMouseUp, { capture: true });
+
+        window.addEventListener("keydown", this._boundKeyDown);
+    }
+
+    // En una cámara ortográfica el encuadre se controla con los límites del
+    // frustum, no con el FOV: hay que recalcularlos al crear y al redimensionar.
+    actualizarFrustum() {
+        const aspect = window.innerWidth / window.innerHeight;
+        const medioAlto = this.ALTURA_VISTA_ORTOGRAFICA / 2;
+        const medioAncho = medioAlto * aspect;
+
+        this.camera.left = -medioAncho;
+        this.camera.right = medioAncho;
+        this.camera.top = medioAlto;
+        this.camera.bottom = -medioAlto;
+        this.camera.updateProjectionMatrix();
+    }
+
+    onResize() {
+        if (!this.camera || !this.renderer) return;
+
+        this.actualizarFrustum();
+        this.renderer.setSize(window.innerWidth, window.innerHeight);
+    }
+
+    onKeyDown(event) {
+        if ((event.key === "x" || event.key === "X") && game.user?.isGM) {
+            debugLog("GM limpia la mesa");
+            this.limpiarPantalla();
+            game.socket.emit(SOCKET_NAME, { action: "clear" });
+        }
+    }
+
+    onMouseDown(event) {
+        if (!this.camera || !this.renderer) return;
+
+        const todosLosDados = this.tiradasActivas.flatMap(t => t.diceMeshes);
+        if (!todosLosDados.length) return;
+
+        this.mouse.x = (event.clientX / window.innerWidth) * 2 - 1;
+        this.mouse.y = -(event.clientY / window.innerHeight) * 2 + 1;
+
+        this.raycaster.setFromCamera(this.mouse, this.camera);
+        const intersecciones = this.raycaster.intersectObjects(todosLosDados, false);
+
+        if (!intersecciones.length) return;
+
+        const dadoClicado = intersecciones[0].object;
+        const tiradaPerteneciente = this.tiradasActivas.find(t =>
+            t.diceMeshes.includes(dadoClicado)
+        );
+
+        if (!tiradaPerteneciente) return;
+
+        // No se puede arrastrar un dado que todavía está cayendo (controlado por física).
+        const infoCaida = this.dadosEnCaida.get(dadoClicado.userData?.diceId);
+        if (infoCaida && !infoCaida.asentado) {
+            debugLog("Intento de mover dado que aún está cayendo, bloqueado");
+            return;
+        }
+
+        const miId = String(game.user?.id ?? "");
+        const idPropietario = String(tiradaPerteneciente.propietarioId ?? "");
+        const esDueno = miId === idPropietario;
+        const esGM = !!game.user?.isGM;
+
+        if (esDueno || esGM) {
+            // Evitamos que el evento llegue al canvas de Foundry debajo:
+            // sin esto, Foundry interpreta el mismo clic como selección de
+            // token, medición de regla, etc. mientras arrastramos un dado.
+            event.stopImmediatePropagation();
+            event.preventDefault();
+
+            this.dadoSeleccionado = dadoClicado;
+            this.canvasContainer.style.pointerEvents = "auto";
+            this.renderer.domElement.style.pointerEvents = "auto";
+            this.canvasContainer.classList.add("interactivo");
+
+            debugLog("Dado seleccionado", { miId, idPropietario, esGM });
+        } else {
+            debugLog("Intento de mover dado ajeno bloqueado");
+        }
+    }
+
+    onMouseMove(event) {
+        if (!this.dadoSeleccionado || !this.camera) return;
+
+        // Mientras arrastramos un dado, ningún movimiento de ratón debe
+        // llegar a Foundry (evita medición de reglas, hover de tokens, etc.).
+        event.stopImmediatePropagation();
+        event.preventDefault();
+
+        this.mouse.x = (event.clientX / window.innerWidth) * 2 - 1;
+        this.mouse.y = -(event.clientY / window.innerHeight) * 2 + 1;
+
+        this.raycaster.setFromCamera(this.mouse, this.camera);
+
+        if (this.raycaster.ray.intersectPlane(this.planoArrastre, this.interseccionPlano)) {
+            this.dadoSeleccionado.position.x = this.interseccionPlano.x;
+            this.dadoSeleccionado.position.z = this.interseccionPlano.z;
+
+            this.emitirMovimientoConThrottle(this.dadoSeleccionado);
+        }
+    }
+
+    // Limita la frecuencia de envío de la posición a la red (evita saturar
+    // el socket si el ratón se mueve más rápido de lo necesario).
+    emitirMovimientoConThrottle(mesh) {
+        const ahora = performance.now();
+        const intervaloMinimoMs = 50; // ~20 actualizaciones por segundo
+
+        if (this._ultimoEnvioMovimiento && (ahora - this._ultimoEnvioMovimiento) < intervaloMinimoMs) {
+            return;
+        }
+        this._ultimoEnvioMovimiento = ahora;
+
+        const diceId = mesh.userData?.diceId;
+        if (!diceId) return;
+
+        game.socket.emit(SOCKET_NAME, {
+            action: "move",
+            diceId,
+            x: mesh.position.x,
+            z: mesh.position.z
+        });
+    }
+
+    // Busca un mesh de dado por su ID en todas las tiradas activas.
+    buscarDadoPorId(diceId) {
+        for (const tirada of this.tiradasActivas) {
+            const encontrado = tirada.diceMeshes.find(m => m.userData?.diceId === diceId);
+            if (encontrado) return encontrado;
+        }
+        return null;
+    }
+
+    // Aplica una posición recibida por red a un dado local (sin volver a emitir).
+    aplicarMovimientoRemoto(diceId, x, z) {
+        const mesh = this.buscarDadoPorId(diceId);
+        if (!mesh) {
+            debugLog("aplicarMovimientoRemoto: dado no encontrado", diceId);
+            return;
+        }
+        mesh.position.x = x;
+        mesh.position.z = z;
+    }
+
+    onMouseUp(event) {
+        if (!this.dadoSeleccionado) return;
+
+        // Igual que en mousedown/mousemove: el soltar tampoco debe llegar
+        // a Foundry mientras estábamos arrastrando un dado.
+        event?.stopImmediatePropagation();
+        event?.preventDefault();
+
+        // Envío final garantizado (sin throttle) para asegurar que la
+        // posición exacta de soltado llega al resto de clientes.
+        const diceId = this.dadoSeleccionado.userData?.diceId;
+        if (diceId) {
+            game.socket.emit(SOCKET_NAME, {
+                action: "move",
+                diceId,
+                x: this.dadoSeleccionado.position.x,
+                z: this.dadoSeleccionado.position.z
+            });
+        }
+
+        this.dadoSeleccionado = null;
+        this.canvasContainer.style.pointerEvents = "none";
+        this.renderer.domElement.style.pointerEvents = "none";
+        this.canvasContainer.classList.remove("interactivo");
+    }
+
+    // Paleta curada de tonos "tierra/joya": cada entrada es [matiz, saturación%, luminosidad%].
+    // Elegidos a mano para que todos resulten elegantes y con buen contraste.
+    // "negro" y "blanco" son acromáticos (s: 0) y usan número del color opuesto.
+    PALETA_COLORES_DADOS = [
+        { nombre: "granate", h: 350, s: 65, l: 35 },
+        { nombre: "esmeralda", h: 152, s: 55, l: 32 },
+        { nombre: "zafiro", h: 215, s: 60, l: 38 },
+        { nombre: "ámbar", h: 38, s: 75, l: 50 },
+        { nombre: "amatista", h: 270, s: 45, l: 40 },
+        { nombre: "topacio", h: 28, s: 65, l: 42 },
+        { nombre: "turquesa", h: 178, s: 50, l: 38 },
+        { nombre: "borgoña", h: 340, s: 55, l: 28 },
+        { nombre: "oliva", h: 80, s: 40, l: 35 },
+        { nombre: "cobalto", h: 225, s: 55, l: 45 },
+        { nombre: "negro", h: 0, s: 0, l: 12 },
+        { nombre: "blanco", h: 0, s: 0, l: 92 }
+    ];
+
+    // Elige un color "a la baraja": recorre toda la paleta en orden aleatorio
+    // sin repetir ninguno, y solo cuando se agota, se vuelve a barajar entera
+    // y se empieza de nuevo. Así no hay repeticiones hasta haber visto todos.
+    generarColorAleatorioConContraste() {
+        if (!this._barajaColores || !this._barajaColores.length) {
+            this._barajaColores = this.barajarArray(this.PALETA_COLORES_DADOS);
+            debugLog("Baraja de colores reiniciada", this._barajaColores.map(c => c.nombre));
+        }
+
+        const elegido = this._barajaColores.pop();
+
+        const colorFondo = this.hslAHexInt(elegido.h, elegido.s, elegido.l);
+        const colorNumero = this.elegirColorNumeroPorContraste(colorFondo);
+
+        return { colorFondo, colorNumero };
+    }
+
+    // Devuelve una copia barajada (Fisher-Yates) del array dado, sin mutar el original.
+    barajarArray(array) {
+        const copia = [...array];
+        for (let i = copia.length - 1; i > 0; i--) {
+            const j = Math.floor(Math.random() * (i + 1));
+            [copia[i], copia[j]] = [copia[j], copia[i]];
+        }
+        return copia;
+    }
+
+    // Calcula el brillo percibido REAL de un color (luminancia relativa a partir
+    // del RGB final), en vez de usar la L de HSL, que no refleja bien el brillo
+    // percibido en colores cálidos como amarillos/ámbares. Devuelve negro o
+    // blanco, el que dé mejor contraste real sobre ese color de fondo.
+    elegirColorNumeroPorContraste(colorHexInt) {
+        const r = (colorHexInt >> 16) & 0xff;
+        const g = (colorHexInt >> 8) & 0xff;
+        const b = colorHexInt & 0xff;
+
+        // Luminancia relativa (fórmula estándar WCAG, simplificada sin gamma-corrección
+        // exacta, suficiente para decidir negro vs blanco con buen criterio).
+        const luminanciaPercibida = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+
+        return luminanciaPercibida > 0.55 ? 0x111111 : 0xf5f5f5;
+    }
+
+    // Convierte HSL (grados, %, %) a un entero 0xRRGGBB, formato usado en el resto del código.
+    hslAHexInt(h, s, l) {
+        s /= 100;
+        l /= 100;
+
+        const c = (1 - Math.abs(2 * l - 1)) * s;
+        const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+        const m = l - c / 2;
+
+        let r = 0, g = 0, b = 0;
+
+        if (h < 60) { r = c; g = x; b = 0; }
+        else if (h < 120) { r = x; g = c; b = 0; }
+        else if (h < 180) { r = 0; g = c; b = x; }
+        else if (h < 240) { r = 0; g = x; b = c; }
+        else if (h < 300) { r = x; g = 0; b = c; }
+        else { r = c; g = 0; b = x; }
+
+        const rInt = Math.round((r + m) * 255);
+        const gInt = Math.round((g + m) * 255);
+        const bInt = Math.round((b + m) * 255);
+
+        return (rInt << 16) | (gInt << 8) | bInt;
+    }
+
+    procesarNuevaTirada(resultados, propietarioId, desvioX = null, desvioZ = null, idsDados = null, esLocal = true, colorFondo = null, colorNumero = null, anguloLanzamiento = null) {
+        if (!Array.isArray(resultados) || !resultados.length) {
+            debugLog("procesarNuevaTirada recibió resultados vacíos");
+            return { desvioGrupoX: 0, desvioGrupoZ: 0, idsDados: [], colorFondo: 0, colorNumero: 0, anguloLanzamiento: 0 };
+        }
+
+        // Si nos pasan el color (porque venimos de un evento de red), lo
+        // reutilizamos para que ambos clientes vean el mismo color y contraste.
+        // Si no, lo generamos aquí (somos el cliente que origina la tirada).
+        let colorFinal, colorNumeroFinal;
+        if (colorFondo != null && colorNumero != null) {
+            colorFinal = colorFondo;
+            colorNumeroFinal = colorNumero;
+        } else {
+            const generado = this.generarColorAleatorioConContraste();
+            colorFinal = generado.colorFondo;
+            colorNumeroFinal = generado.colorNumero;
+        }
+
+        let desvioGrupoX = desvioX;
+        let desvioGrupoZ = desvioZ;
+
+        if (desvioGrupoX == null || desvioGrupoZ == null) {
+            // Cliente que origina la tirada: elegimos la siguiente zona del
+            // ciclo (abajo-derecha, arriba-izquierda, abajo-izquierda,
+            // arriba-derecha, centro...) y añadimos variación dentro de ella.
+            const zona = this.ZONAS_MESA[this._contadorTiradas % this.ZONAS_MESA.length];
+            this._contadorTiradas++;
+
+            desvioGrupoX = zona.x + ((Math.random() * 3) - 1.5);
+            desvioGrupoZ = zona.z + ((Math.random() * 2.4) - 1.2);
+
+            debugLog("Zona de tirada elegida", { zona: zona.nombre, desvioGrupoX, desvioGrupoZ });
+        }
+
+        // Ángulo (en radianes) desde el que "se lanzan" los dados de esta tirada,
+        // compartido por todos los dados del grupo para que caigan en diagonal
+        // de forma coherente, como si vinieran lanzados desde una misma mano.
+        const anguloLanzamientoFinal = anguloLanzamiento ?? (Math.random() * Math.PI * 2);
+
+        const nuevaTirada = {
+            id: foundry.utils.randomID(),
+            color: colorFinal,
+            propietarioId,
+            diceMeshes: []
+        };
+
+        // Si nos pasan IDs (porque venimos de un evento de socket remoto),
+        // los reutilizamos para que ambos clientes referencien el mismo dado.
+        // Si no, los generamos aquí (somos el cliente que origina la tirada).
+        const idsFinales = [];
+
+        resultados.forEach((valor, index) => {
+            const diceId = idsDados?.[index] ?? foundry.utils.randomID();
+            idsFinales.push(diceId);
+
+            const dadoMesh = this.crearDadoD6Mesh(
+                valor,
+                nuevaTirada.color,
+                colorNumeroFinal,
+                index,
+                desvioGrupoX,
+                desvioGrupoZ,
+                diceId,
+                esLocal,
+                anguloLanzamientoFinal
+            );
+            nuevaTirada.diceMeshes.push(dadoMesh);
+        });
+
+        this.tiradasActivas.push(nuevaTirada);
+
+        debugLog("Nueva tirada renderizada", {
+            propietarioId,
+            resultados,
+            desvioGrupoX,
+            desvioGrupoZ,
+            idsFinales,
+            esLocal,
+            anguloLanzamientoFinal
+        });
+
+        return {
+            desvioGrupoX,
+            desvioGrupoZ,
+            idsDados: idsFinales,
+            colorFondo: colorFinal,
+            colorNumero: colorNumeroFinal,
+            anguloLanzamiento: anguloLanzamientoFinal
+        };
+    }
+
+    crearDadoD6Mesh(resultado, colorHex, colorNumeroHex, index, desvioGrupoX, desvioGrupoZ, diceId, esLocal, anguloLanzamiento) {
+        const geometry = new THREE.BoxGeometry(2, 2, 2);
+        const colorCSS = `#${colorHex.toString(16).padStart(6, "0")}`;
+        const colorNumeroCSS = `#${colorNumeroHex.toString(16).padStart(6, "0")}`;
+        const materialesCaras = [];
+        const configuracionCaras = [4, 3, 1, 6, 5, 2];
+
+        for (let i = 0; i < 6; i++) {
+            materialesCaras.push(
+                new THREE.MeshStandardMaterial({
+                    map: this.generarTexturaNumero(
+                        configuracionCaras[i],
+                        colorCSS,
+                        this.rotacionCompensacionPorCara(Number(resultado), i),
+                        colorNumeroCSS
+                    ),
+                    roughness: 0.35,
+                    metalness: 0.08
+                })
+            );
+        }
+
+        const cube = new THREE.Mesh(geometry, materialesCaras);
+        cube.userData.diceId = diceId;
+        cube.userData.resultadoFinal = Number(resultado);
+
+        const dadosPorFila = 5;
+        const columna = index % dadosPorFila;
+        const fila = Math.floor(index / dadosPorFila);
+
+        const separacionX = 3.6;
+        const separacionZ = 3.6;
+
+        const localX = (columna - (dadosPorFila - 1) / 2) * separacionX;
+        const localZ = fila * separacionZ;
+
+        const caosIndividualX = (Math.random() * 0.4) - 0.2;
+        const caosIndividualZ = (Math.random() * 0.4) - 0.2;
+
+        // Punto de REAGRUPACIÓN final (la esquina/zona de la mesa donde el
+        // dado se desliza tras asentarse), usando la formación en grilla.
+        const posXDestino = localX + desvioGrupoX + caosIndividualX;
+        const posZDestino = localZ + desvioGrupoZ + caosIndividualZ;
+
+        // Punto de CAÍDA (donde la física hace que el dado aterrice y bote),
+        // mucho más centrado en la mesa que la zona de reagrupación final,
+        // con su propia formación en grilla y dispersión más pequeña.
+        const dispersionCaidaX = (Math.random() * 3) - 1.5;
+        const dispersionCaidaZ = (Math.random() * 2.4) - 1.2;
+        const posXCaida = (localX * 0.5) + dispersionCaidaX;
+        const posZCaida = (localZ * 0.5) + dispersionCaidaZ;
+
+        cube.userData.posXDestino = posXDestino;
+        cube.userData.posZDestino = posZDestino;
+        cube.userData.posXCaida = posXCaida;
+        cube.userData.posZCaida = posZCaida;
+        cube.userData.anguloLanzamiento = anguloLanzamiento;
+
+        // Posición inicial: desplazada respecto al punto de CAÍDA (no al
+        // destino final) en la dirección OPUESTA al ángulo de lanzamiento,
+        // con algo de variación individual para que no todos compartan
+        // exactamente el mismo punto de partida.
+        const distanciaOrigen = 7 + Math.random() * 3;
+        const anguloIndividual = anguloLanzamiento + ((Math.random() * 0.5) - 0.25);
+        const origenX = posXCaida - Math.cos(anguloIndividual) * distanciaOrigen;
+        const origenZ = posZCaida - Math.sin(anguloIndividual) * distanciaOrigen;
+
+        const alturaInicial = 10 + Math.random() * 4;
+        cube.position.set(origenX, alturaInicial, origenZ);
+
+        // Mientras cae, la rotación es libre (la controla la física).
+        // El ajuste a la orientación final se hace al asentarse.
+        cube.rotation.set(
+            Math.random() * Math.PI * 2,
+            Math.random() * Math.PI * 2,
+            Math.random() * Math.PI * 2
+        );
+
+        this.scene.add(cube);
+
+        // Si somos el cliente que origina la tirada, creamos el cuerpo físico
+        // y lo simulamos localmente, emitiendo su posición por red.
+        // Si somos un cliente receptor, NO simulamos física propia: solo
+        // recibiremos posiciones por socket y las aplicaremos directamente.
+        if (esLocal) {
+            this.lanzarDadoConFisica(cube);
+        } else {
+            this.dadosEnCaida.set(diceId, { mesh: cube, body: null, asentado: false, esLocal: false });
+        }
+
+        return cube;
+    }
+
+    lanzarDadoConFisica(mesh) {
+        const forma = new CANNON.Box(new CANNON.Vec3(1, 1, 1)); // half-extents = 1 (caja de 2x2x2)
+        const body = new CANNON.Body({
+            mass: 1,
+            shape: forma,
+            material: this.materialFisicoDado,
+            linearDamping: 0.15,
+            angularDamping: 0.4
+        });
+
+        body.position.set(mesh.position.x, mesh.position.y, mesh.position.z);
+        body.quaternion.set(mesh.quaternion.x, mesh.quaternion.y, mesh.quaternion.z, mesh.quaternion.w);
+
+        // Velocidad inicial: empuje en la dirección del ángulo de lanzamiento
+        // de esta tirada (hacia el destino), más caída vertical y algo de
+        // variación individual para que no todos los dados caigan idénticos.
+        const angulo = mesh.userData.anguloLanzamiento ?? (Math.random() * Math.PI * 2);
+        const fuerzaHorizontal = 5 + Math.random() * 2.5;
+
+        body.velocity.set(
+            Math.cos(angulo) * fuerzaHorizontal,
+            -2,
+            Math.sin(angulo) * fuerzaHorizontal
+        );
+        body.angularVelocity.set(
+            (Math.random() * 10) - 5,
+            (Math.random() * 10) - 5,
+            (Math.random() * 10) - 5
+        );
+
+        this.mundoFisico.addBody(body);
+
+        this.dadosEnCaida.set(mesh.userData.diceId, {
+            mesh,
+            body,
+            asentado: false,
+            esLocal: true,
+            ultimoEnvioMs: 0
+        });
+    }
+
+    orientarCaraSuperior(mesh, resultado) {
+        mesh.rotation.set(0, 0, 0);
+
+        switch (Number(resultado)) {
+            case 1: break;
+            case 2: mesh.rotation.x = Math.PI / 2; break;
+            case 3: mesh.rotation.z = -Math.PI / 2; break;
+            case 4: mesh.rotation.z = Math.PI / 2; break;
+            case 5: mesh.rotation.x = -Math.PI / 2; break;
+            case 6: mesh.rotation.x = Math.PI; break;
+            default: break;
+        }
+    }
+
+    // Calcula cuántos grados hay que pre-rotar la textura de una cara concreta
+    // para que, tras la rotación del cubo entero (orientarCaraSuperior), el
+    // número se vea siempre vertical visto desde la cámara (eje +Y mundial).
+    // Solo importa el ángulo para la cara que queda mirando hacia la cámara;
+    // las demás no son visibles, pero se incluyen por completitud.
+    rotacionCompensacionPorCara(resultado, indiceCara) {
+        // Tabla [resultado]: { caraVisible: índice de la cara que queda arriba, angulo: grados a compensar }
+        // Se ajusta empíricamente según la convención UV de THREE.BoxGeometry.
+        const tabla = {
+            1: { caraVisible: 2, angulo: 0 },
+            2: { caraVisible: 5, angulo: 180 },
+            3: { caraVisible: 1, angulo: -90 },
+            4: { caraVisible: 0, angulo: 90 },
+            5: { caraVisible: 4, angulo: 0 },
+            6: { caraVisible: 3, angulo: 0 }
+        };
+
+        const entrada = tabla[resultado];
+        if (!entrada || entrada.caraVisible !== indiceCara) return 0;
+        return entrada.angulo;
+    }
+
+    generarTexturaNumero(numero, colorFondo, anguloCompensacionGrados = 0, colorNumero = "#111111") {
+        const canvas = document.createElement("canvas");
+        canvas.width = 256;
+        canvas.height = 256;
+
+        const ctx = canvas.getContext("2d");
+        ctx.fillStyle = colorFondo;
+        ctx.fillRect(0, 0, 256, 256);
+
+        ctx.save();
+        ctx.translate(128, 128);
+        ctx.rotate((anguloCompensacionGrados * Math.PI) / 180);
+        ctx.fillStyle = colorNumero;
+        ctx.font = "bold 130px Arial, sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(String(numero), 0, 4);
+        ctx.restore();
+
+        const texture = new THREE.CanvasTexture(canvas);
+        texture.needsUpdate = true;
+        return texture;
+    }
+
+    removerTiradaDeEscena(tirada) {
+        if (!tirada?.diceMeshes?.length) return;
+
+        tirada.diceMeshes.forEach(mesh => {
+            // Si el dado todavía estaba cayendo, limpiamos también su cuerpo
+            // físico y su entrada de seguimiento para no dejar nada huérfano.
+            const diceId = mesh.userData?.diceId;
+            const infoCaida = diceId ? this.dadosEnCaida.get(diceId) : null;
+            if (infoCaida) {
+                if (infoCaida.body) {
+                    this.mundoFisico.removeBody(infoCaida.body);
+                }
+                this.dadosEnCaida.delete(diceId);
+            }
+
+            this.scene.remove(mesh);
+            mesh.geometry?.dispose();
+
+            if (Array.isArray(mesh.material)) {
+                mesh.material.forEach(m => {
+                    if (m.map) m.map.dispose();
+                    m.dispose();
+                });
+            } else if (mesh.material) {
+                if (mesh.material.map) mesh.material.map.dispose();
+                mesh.material.dispose();
+            }
+        });
+    }
+
+    limpiarPantalla() {
+        while (this.tiradasActivas.length > 0) {
+            this.removerTiradaDeEscena(this.tiradasActivas.shift());
+        }
+
+        debugLog("Mesa limpiada");
+    }
+
+    actualizarFisica() {
+        if (!this.mundoFisico || !this.dadosEnCaida.size) return;
+
+        const pasoFijo = 1 / 60;
+        this.mundoFisico.step(pasoFijo);
+
+        for (const [diceId, info] of this.dadosEnCaida) {
+            if (info.asentado) continue;
+
+            if (info.esLocal && info.body) {
+                // Sincronizar mesh visual con el cuerpo físico simulado localmente.
+                info.mesh.position.set(info.body.position.x, info.body.position.y, info.body.position.z);
+                info.mesh.quaternion.set(
+                    info.body.quaternion.x,
+                    info.body.quaternion.y,
+                    info.body.quaternion.z,
+                    info.body.quaternion.w
+                );
+
+                // Emitir posición/rotación por red con throttle (~20/seg).
+                const ahora = performance.now();
+                if (!info.ultimoEnvioMs || (ahora - info.ultimoEnvioMs) >= 50) {
+                    info.ultimoEnvioMs = ahora;
+                    game.socket.emit(SOCKET_NAME, {
+                        action: "fisica",
+                        diceId,
+                        x: info.body.position.x,
+                        y: info.body.position.y,
+                        z: info.body.position.z,
+                        qx: info.body.quaternion.x,
+                        qy: info.body.quaternion.y,
+                        qz: info.body.quaternion.z,
+                        qw: info.body.quaternion.w
+                    });
+                }
+
+                // Detectar si el dado se ha asentado (velocidad lineal y angular bajas).
+                const velocidadLineal = info.body.velocity.length();
+                const velocidadAngular = info.body.angularVelocity.length();
+
+                if (velocidadLineal < this.UMBRAL_VELOCIDAD_ASENTADO &&
+                    velocidadAngular < this.UMBRAL_ANGULAR_ASENTADO) {
+                    this.asentarDado(diceId, info, true);
+                }
+            }
+            // Si no es local (cliente receptor), no hacemos nada aquí:
+            // la posición se actualiza directamente al recibir el evento de red
+            // ("fisica" o "asentado"), no en este bucle.
+        }
+    }
+
+    // Aplica el giro final de ajuste hacia la orientación correcta y saca
+    // el dado del sistema de física, dejándolo listo para ser arrastrado.
+    asentarDado(diceId, info, emitirPorRed) {
+        if (info.asentado) return;
+        info.asentado = true;
+
+        if (info.body) {
+            this.mundoFisico.removeBody(info.body);
+        }
+
+        const mesh = info.mesh;
+        const resultado = mesh.userData.resultadoFinal;
+        const destinoX = mesh.userData.posXDestino;
+        const destinoZ = mesh.userData.posZDestino;
+
+        // Pequeña animación de ajuste: en vez de saltar de golpe a la rotación
+        // final, interpolamos suavemente desde la rotación actual (la que tenía
+        // al detenerse la física) hasta la orientación correcta del resultado.
+        const rotacionInicial = mesh.quaternion.clone();
+
+        const meshObjetivo = new THREE.Object3D();
+        this.orientarCaraSuperior(meshObjetivo, resultado);
+        const rotacionFinal = meshObjetivo.quaternion.clone();
+
+        const posicionInicial = mesh.position.clone();
+        const posicionFinal = new THREE.Vector3(destinoX, 1, destinoZ);
+
+        const duracionMs = 750;
+        const inicioMs = performance.now();
+
+        const pasoAjuste = () => {
+            const ahora = performance.now();
+            const t = Math.min(1, (ahora - inicioMs) / duracionMs);
+            const tSuave = 1 - Math.pow(1 - t, 3); // ease-out cúbico
+
+            mesh.quaternion.slerpQuaternions(rotacionInicial, rotacionFinal, tSuave);
+            mesh.position.lerpVectors(posicionInicial, posicionFinal, tSuave);
+
+            if (t < 1) {
+                requestAnimationFrame(pasoAjuste);
+            } else {
+                mesh.position.copy(posicionFinal);
+                mesh.quaternion.copy(rotacionFinal);
+                this.dadosEnCaida.delete(diceId);
+            }
+        };
+        requestAnimationFrame(pasoAjuste);
+
+        if (emitirPorRed) {
+            game.socket.emit(SOCKET_NAME, {
+                action: "asentado",
+                diceId
+            });
+        }
+    }
+
+    // Aplica una actualización de física recibida por red (cliente receptor).
+    aplicarFisicaRemota(diceId, x, y, z, qx, qy, qz, qw) {
+        const info = this.dadosEnCaida.get(diceId);
+        if (!info || info.asentado) return;
+
+        info.mesh.position.set(x, y, z);
+        info.mesh.quaternion.set(qx, qy, qz, qw);
+    }
+
+    // Recibe la señal de que el cliente origen ya asentó el dado: en el
+    // receptor, simplemente disparamos la misma animación de ajuste final.
+    aplicarAsentadoRemoto(diceId) {
+        const info = this.dadosEnCaida.get(diceId);
+        if (!info || info.asentado) return;
+
+        this.asentarDado(diceId, info, false);
+    }
+
+    animate = () => {
+        requestAnimationFrame(this.animate);
+        this.actualizarFisica();
+        if (this.renderer && this.scene && this.camera) {
+            this.renderer.render(this.scene, this.camera);
+        }
+    };
+}
+
+let globalDice3DManagerInstance = null;
+
+function extraerDadosDeRoll(rollData) {
+    const dados = [];
+
+    // Foundry moderno guarda los dados dentro de "terms" (class "Die"),
+    // no en "dice" (que suele venir vacío como legado).
+    const terms = rollData?.terms || [];
+    for (const term of terms) {
+        const claseDie =
+            (typeof Die !== "undefined" && term instanceof Die) ||
+            (foundry?.dice?.terms?.Die && term instanceof foundry.dice.terms.Die);
+
+        const pareceDie =
+            term?.class === "Die" || (term?.faces != null && term?.results != null);
+
+        if (!claseDie && !pareceDie) continue;
+        dados.push(term);
+    }
+
+    // Fallback por si alguna versión / sistema sí rellena "dice".
+    if (!dados.length && rollData?.dice?.length) {
+        dados.push(...rollData.dice);
+    }
+
+    return dados;
+}
+
+function extraerResultadosD6(chatMessage) {
+    const resultadosD6 = [];
+    const rolls = chatMessage?.rolls || [];
+
+    debugLog("Extrayendo resultados de rolls", rolls);
+
+    for (const roll of rolls) {
+        const rollData = typeof roll === "string" ? JSON.parse(roll) : roll;
+        const dados = extraerDadosDeRoll(rollData);
+
+        for (const die of dados) {
+            const faces = Number(die.faces ?? die.f ?? 0);
+            if (faces !== 6) continue;
+
+            const results = die.results || die.r || [];
+            for (const res of results) {
+                // Ignoramos descartes (ej. en kh/kl) para no contar dados que no aplican.
+                if (res?.active === false || res?.discarded === true) continue;
+
+                const valor = typeof res === "object" ? (res.result ?? res.v) : res;
+                if (valor != null) resultadosD6.push(Number(valor));
+            }
+        }
+    }
+
+    debugLog("Resultados d6 extraídos", resultadosD6);
+    return resultadosD6;
+}
+
+Hooks.once("init", () => {
+    debugLog("Hook init");
+
+    game.socket.on(SOCKET_NAME, data => {
+        debugLog("Socket recibido", {
+            clienteActual: game.user?.id,
+            data
+        });
+
+        if (!globalDice3DManagerInstance) return;
+        if (!data?.action) return;
+
+        if (data.action === "roll") {
+            if (String(data.propietarioId) === String(game.user?.id)) return;
+
+            globalDice3DManagerInstance.procesarNuevaTirada(
+                data.resultados || [],
+                data.propietarioId,
+                data.desvioX,
+                data.desvioZ,
+                data.idsDados || null,
+                false, // esLocal: este cliente solo recibe, no simula la física
+                data.colorFondo ?? null,
+                data.colorNumero ?? null,
+                data.anguloLanzamiento ?? null
+            );
+        }
+
+        if (data.action === "fisica") {
+            globalDice3DManagerInstance.aplicarFisicaRemota(
+                data.diceId,
+                data.x, data.y, data.z,
+                data.qx, data.qy, data.qz, data.qw
+            );
+        }
+
+        if (data.action === "asentado") {
+            globalDice3DManagerInstance.aplicarAsentadoRemoto(data.diceId);
+        }
+
+        if (data.action === "move") {
+            globalDice3DManagerInstance.aplicarMovimientoRemoto(
+                data.diceId,
+                data.x,
+                data.z
+            );
+        }
+
+        if (data.action === "clear") {
+            globalDice3DManagerInstance.limpiarPantalla();
+        }
+    });
+
+    Hooks.on("createChatMessage", (chatMessage, options, userId) => {
+        // En Foundry v14 el autor del mensaje está en "author", no en "user"
+        // (en versiones antiguas era "user"). Usamos fallback por compatibilidad.
+        const autorId = chatMessage?.author?.id ?? chatMessage?.user?.id ?? userId;
+
+        debugLog("createChatMessage disparado", {
+            clienteActual: game.user?.id,
+            userIdHook: userId,
+            messageUserId: autorId,
+            chatMessage
+        });
+
+        if (!globalDice3DManagerInstance) return;
+        if (String(autorId) !== String(game.user?.id)) return;
+
+        const resultadosD6 = extraerResultadosD6(chatMessage);
+        if (!resultadosD6.length) {
+            debugLog("No se detectaron d6 en el mensaje");
+            return;
+        }
+
+        const { desvioGrupoX, desvioGrupoZ, idsDados, colorFondo, colorNumero, anguloLanzamiento } =
+            globalDice3DManagerInstance.procesarNuevaTirada(
+                resultadosD6,
+                game.user.id
+            );
+
+        const paqueteRed = {
+            action: "roll",
+            resultados: resultadosD6,
+            propietarioId: game.user.id,
+            desvioX: desvioGrupoX,
+            desvioZ: desvioGrupoZ,
+            idsDados,
+            colorFondo,
+            colorNumero,
+            anguloLanzamiento
+        };
+
+        debugLog("Emitiendo paquete de red", paqueteRed);
+        game.socket.emit(SOCKET_NAME, paqueteRed);
+    });
+});
+
+Hooks.once("ready", () => {
+    debugLog("Hook ready");
+
+    globalDice3DManagerInstance = new Dice3DManager();
+
+    window.Dados3D = {
+        manager: globalDice3DManagerInstance,
+        test: (resultados = [1, 3, 6], propietarioId = game.user?.id) =>
+            globalDice3DManagerInstance?.procesarNuevaTirada(resultados, propietarioId),
+        clear: () => globalDice3DManagerInstance?.limpiarPantalla()
+    };
+
+    debugLog("API de depuración expuesta en window.Dados3D");
+});

@@ -565,11 +565,36 @@ class Dice3DManager {
         return (rInt << 16) | (gInt << 8) | bInt;
     }
 
+    // Color personalizado que el Master puede elegir en los ajustes de Daus.
+    // Solo se aplica a las tiradas del propio Master; devuelve null si no hay
+    // color configurado o si quien lanza no es Master.
+    obtenerColorGMConfigurado() {
+        if (!game.user?.isGM) return null;
+        const guardado = game.settings?.get(MODULE_ID, "gmDiceColor");
+        if (!guardado) return null;
+        const hex = String(guardado).replace(/^#/, "");
+        const expandido = hex.length === 3 ? hex.split("").map(c => c + c).join("") : hex;
+        if (!/^[0-9a-fA-F]{6}$/.test(expandido)) return null;
+        return parseInt(expandido, 16);
+    }
+
     // Color del perfil de Foundry del jugador o Master que hace la tirada.
-    // Si no tiene color configurado, se elige uno estable a partir de su ID
-    // para que el mismo usuario conserve siempre el mismo tono.
+    // Si el Master ha elegido un color propio en los ajustes, se usa ese en
+    // sus tiradas. Si no tiene color configurado, se elige uno estable a
+    // partir de su ID para que el mismo usuario conserve siempre el mismo tono.
     obtenerColorPorUsuario(propietarioId) {
         const usuario = game.users?.get(propietarioId);
+
+        if (game.user?.isGM && usuario?.isGM) {
+            const colorGM = this.obtenerColorGMConfigurado();
+            if (colorGM != null) {
+                return {
+                    colorFondo: colorGM,
+                    colorNumero: this.elegirColorNumeroPorContraste(colorGM)
+                };
+            }
+        }
+
         const colorBruto = usuario?.color;
 
         if (colorBruto) {
@@ -1287,8 +1312,137 @@ function extraerResultadosD6(chatMessage) {
     return resultadosD6;
 }
 
+// Panel exclusivo del Master para elegir el color de sus propios dados.
+// Se abre desde Ajustes del módulo -> Daus ("Color dels daus del Master").
+class DausGMColorApplication extends foundry.applications.api.ApplicationV2 {
+    static DEFAULT_OPTIONS = {
+        id: "daus-gm-color",
+        classes: ["daus", "daus-gm-color-app"],
+        tag: "form",
+        window: {
+            title: "Daus · Color dels daus del Master",
+            icon: "fas fa-palette",
+            resizable: false
+        },
+        position: { width: 380 },
+        actions: {
+            guardar: DausGMColorApplication.guardar,
+            restablir: DausGMColorApplication.restablir
+        }
+    };
+
+    static colorActual() {
+        const guardado = game.settings?.get(MODULE_ID, "gmDiceColor") || "";
+        const hex = String(guardado).replace(/^#/, "");
+        const expandido = hex.length === 3 ? hex.split("").map(c => c + c).join("") : hex;
+        return /^[0-9a-fA-F]{6}$/.test(expandido) ? `#${expandido}` : "#8b1e3f";
+    }
+
+    static expandirHex(valor) {
+        const net = String(valor ?? "").trim().replace(/^#/, "");
+        const expandido = net.length === 3 ? net.split("").map(c => c + c).join("") : net;
+        return /^[0-9a-fA-F]{6}$/.test(expandido) ? `#${expandido}` : null;
+    }
+
+    constructor(...args) {
+        super(...args);
+        DausGMColorApplication._instancia = this;
+    }
+
+    static tancar() {
+        DausGMColorApplication._instancia?.close?.();
+    }
+
+    async _renderHTML() {
+        const color = DausGMColorApplication.colorActual();
+        return `
+            <div class="daus-gm-color-cos">
+                <p>Tria el color dels daus de les teves tirades. El número s'ajusta automàticament perquè sigui ben llegible i tots els jugadors veuran el mateix color.</p>
+                <div class="form-group">
+                    <label for="daus-gm-color-picker">Color</label>
+                    <div class="daus-color-fila">
+                        <input type="color" id="daus-gm-color-picker" name="color" value="${color}">
+                        <input type="text" id="daus-gm-color-hex" name="hex" value="${color}" maxlength="7" spellcheck="false">
+                        <span class="daus-vista-previa" id="daus-gm-color-previa" title="Vista prèvia">6</span>
+                    </div>
+                </div>
+                <footer class="sheet-footer flexrow">
+                    <button type="button" data-action="guardar"><i class="fas fa-save"></i> Desar</button>
+                    <button type="button" data-action="restablir"><i class="fas fa-undo"></i> Color del perfil</button>
+                </footer>
+            </div>
+        `;
+    }
+
+    _replaceHTML(result, content) {
+        content.innerHTML = result;
+        const picker = content.querySelector("#daus-gm-color-picker");
+        const hex = content.querySelector("#daus-gm-color-hex");
+        const previa = content.querySelector("#daus-gm-color-previa");
+
+        const actualitzarPrevia = (valor) => {
+            const valid = DausGMColorApplication.expandirHex(valor);
+            if (!valid) return;
+            previa.style.backgroundColor = valid;
+            const r = parseInt(valid.slice(1, 3), 16);
+            const g = parseInt(valid.slice(3, 5), 16);
+            const b = parseInt(valid.slice(5, 7), 16);
+            previa.style.color = (0.299 * r + 0.587 * g + 0.114 * b) / 255 > 0.55 ? "#111111" : "#f5f5f5";
+        };
+
+        picker.addEventListener("input", () => {
+            hex.value = picker.value;
+            actualitzarPrevia(picker.value);
+        });
+        hex.addEventListener("input", () => {
+            const valid = DausGMColorApplication.expandirHex(hex.value);
+            if (valid) {
+                picker.value = valid;
+                actualitzarPrevia(valid);
+            }
+        });
+        actualitzarPrevia(picker.value);
+    }
+
+    static async guardar(event, target) {
+        const form = target.closest("form");
+        const valid = DausGMColorApplication.expandirHex(form.querySelector("#daus-gm-color-hex").value);
+        if (!valid) {
+            ui.notifications?.warn("Introdueix un color hexadecimal vàlid (p. ex. #8b1e3f).");
+            return;
+        }
+        await game.settings.set(MODULE_ID, "gmDiceColor", valid);
+        DausGMColorApplication.tancar();
+    }
+
+    static async restablir() {
+        await game.settings.set(MODULE_ID, "gmDiceColor", "");
+        DausGMColorApplication.tancar();
+    }
+}
+
 Hooks.once("init", () => {
     debugLog("Hook init");
+
+    // Color personalitzat només per a les tirades del Master (scope "world":
+    // només el Master pot modificar-lo). El menú és restricted: true.
+    game.settings.register(MODULE_ID, "gmDiceColor", {
+        name: "Color dels daus del Master",
+        hint: "Color personalitzat per a les tirades del Master. Buit = color del perfil de Foundry.",
+        scope: "world",
+        config: false,
+        type: String,
+        default: ""
+    });
+
+    game.settings.registerMenu(MODULE_ID, "gmDiceColorMenu", {
+        name: "Color dels daus del Master",
+        label: "Triar color…",
+        hint: "Només el Master pot triar el color dels seus daus.",
+        icon: "fas fa-palette",
+        type: DausGMColorApplication,
+        restricted: true
+    });
 
     game.socket.on(SOCKET_NAME, data => {
         debugLog("Socket recibido", {
@@ -1404,7 +1558,15 @@ Hooks.once("ready", () => {
         manager: globalDice3DManagerInstance,
         test: (resultados = [1, 3, 6], propietarioId = game.user?.id) =>
             globalDice3DManagerInstance?.procesarNuevaTirada(resultados, propietarioId),
-        clear: () => globalDice3DManagerInstance?.limpiarPantalla()
+        clear: () => globalDice3DManagerInstance?.limpiarPantalla(),
+        obrirColorGM: () => game.user?.isGM ? new DausGMColorApplication().render(true) : null,
+        setGMColor: (hex) => {
+            if (!game.user?.isGM) return false;
+            const valid = DausGMColorApplication.expandirHex(hex);
+            if (!valid) return false;
+            game.settings.set(MODULE_ID, "gmDiceColor", valid);
+            return true;
+        }
     };
 
     debugLog("API de depuración expuesta en window.Daus3D");

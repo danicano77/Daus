@@ -245,6 +245,10 @@ class Dice3DManager {
             event.stopImmediatePropagation();
             event.preventDefault();
 
+            // Si el dado todavía estaba terminando su animación de asentado,
+            // la cancelamos para que no pelee con el arrastre.
+            dadoClicado.userData._animacionId = (dadoClicado.userData._animacionId ?? 0) + 1;
+
             this.dadoSeleccionado = dadoClicado;
             this.canvasContainer.style.pointerEvents = "auto";
             this.renderer.domElement.style.pointerEvents = "auto";
@@ -270,15 +274,30 @@ class Dice3DManager {
         this.raycaster.setFromCamera(this.mouse, this.camera);
 
         if (this.raycaster.ray.intersectPlane(this.planoArrastre, this.interseccionPlano)) {
-            this.dadoSeleccionado.position.x = this.interseccionPlano.x;
-            this.dadoSeleccionado.position.z = this.interseccionPlano.z;
+            const dado = this.dadoSeleccionado;
+            const deltaX = this.interseccionPlano.x - dado.position.x;
+            const deltaZ = this.interseccionPlano.z - dado.position.z;
+            dado.position.x = this.interseccionPlano.x;
+            dado.position.z = this.interseccionPlano.z;
 
-            this.emitirMovimientoConThrottle(this.dadoSeleccionado);
+            // Al arrastrarlo, el dado rota en la dirección del movimiento (como
+            // si rodara sobre la mesa) y se va reorientando para que el número
+            // del resultado se mantenga derecho y legible.
+            const distancia = Math.hypot(deltaX, deltaZ);
+            if (distancia > 0.0001) {
+                const eje = new THREE.Vector3(deltaZ, 0, -deltaX).normalize();
+                const angulo = Math.min(distancia * 0.45, 0.5);
+                const giro = new THREE.Quaternion().setFromAxisAngle(eje, angulo);
+                dado.quaternion.premultiply(giro);
+                dado.quaternion.slerp(this.orientacionRecta(dado), 0.25);
+            }
+
+            this.emitirMovimientoConThrottle(dado);
         }
     }
 
-    // Limita la frecuencia de envío de la posición a la red (evita saturar
-    // el socket si el ratón se mueve más rápido de lo necesario).
+    // Limita la frecuencia de envío de la posición y rotación a la red (evita
+    // saturar el socket si el ratón se mueve más rápido de lo necesario).
     emitirMovimientoConThrottle(mesh) {
         const ahora = performance.now();
         const intervaloMinimoMs = 50; // ~20 actualizaciones por segundo
@@ -295,7 +314,11 @@ class Dice3DManager {
             action: "move",
             diceId,
             x: mesh.position.x,
-            z: mesh.position.z
+            z: mesh.position.z,
+            qx: mesh.quaternion.x,
+            qy: mesh.quaternion.y,
+            qz: mesh.quaternion.z,
+            qw: mesh.quaternion.w
         });
     }
 
@@ -308,8 +331,9 @@ class Dice3DManager {
         return null;
     }
 
-    // Aplica una posición recibida por red a un dado local (sin volver a emitir).
-    aplicarMovimientoRemoto(diceId, x, z) {
+    // Aplica una posición y rotación recibidas por red a un dado local
+    // (sin volver a emitir).
+    aplicarMovimientoRemoto(diceId, x, z, qx, qy, qz, qw) {
         const mesh = this.buscarDadoPorId(diceId);
         if (!mesh) {
             debugLog("aplicarMovimientoRemoto: dado no encontrado", diceId);
@@ -317,6 +341,21 @@ class Dice3DManager {
         }
         mesh.position.x = x;
         mesh.position.z = z;
+        if (qx != null && qy != null && qz != null && qw != null) {
+            mesh.quaternion.set(qx, qy, qz, qw);
+        }
+    }
+
+    // Al soltar el dado, lo endereza suavemente para que el número quede
+    // derecho, y lo sincroniza con el resto de clientes.
+    aplicarFinMovimientoRemoto(diceId, x, z) {
+        const mesh = this.buscarDadoPorId(diceId);
+        if (!mesh) return;
+        if (x != null && z != null) {
+            mesh.position.x = x;
+            mesh.position.z = z;
+        }
+        this.animarHaciaQuaternion(mesh, this.orientacionRecta(mesh), 300);
     }
 
     onMouseUp(event) {
@@ -328,14 +367,17 @@ class Dice3DManager {
         event?.preventDefault();
 
         // Envío final garantizado (sin throttle) para asegurar que la
-        // posición exacta de soltado llega al resto de clientes.
-        const diceId = this.dadoSeleccionado.userData?.diceId;
+        // posición exacta de soltado llega al resto de clientes, y que todos
+        // enderezan el dado de la misma forma.
+        const dado = this.dadoSeleccionado;
+        const diceId = dado.userData?.diceId;
         if (diceId) {
+            this.animarHaciaQuaternion(dado, this.orientacionRecta(dado), 300);
             game.socket.emit(SOCKET_NAME, {
-                action: "move",
+                action: "moveEnd",
                 diceId,
-                x: this.dadoSeleccionado.position.x,
-                z: this.dadoSeleccionado.position.z
+                x: dado.position.x,
+                z: dado.position.z
             });
         }
 
@@ -431,38 +473,6 @@ class Dice3DManager {
         return (rInt << 16) | (gInt << 8) | bInt;
     }
 
-    // Calcula las posiciones finales de una tirada ordenadas de mayor a menor
-    // resultado, de izquierda a derecha y por filas. Devuelve un array en el
-    // mismo orden que "resultados" (índice original -> {x, z}) para poder
-    // compartirlo por red y que todos los clientes coloquen igual los dados.
-    calcularDestinosOrdenados(resultados, desvioGrupoX, desvioGrupoZ) {
-        const orden = resultados
-            .map((valor, index) => ({ valor: Number(valor), index }))
-            .sort((a, b) => (b.valor - a.valor) || (a.index - b.index));
-
-        const dadosPorFila = 5;
-        const separacionX = 3.6;
-        const separacionZ = 3.6;
-        const destinos = new Array(resultados.length);
-
-        orden.forEach(({ index }, posicion) => {
-            const columna = posicion % dadosPorFila;
-            const fila = Math.floor(posicion / dadosPorFila);
-            const localX = (columna - (dadosPorFila - 1) / 2) * separacionX;
-            const localZ = fila * separacionZ;
-
-            const caosIndividualX = (Math.random() * 0.4) - 0.2;
-            const caosIndividualZ = (Math.random() * 0.4) - 0.2;
-
-            destinos[index] = {
-                x: localX + desvioGrupoX + caosIndividualX,
-                z: localZ + desvioGrupoZ + caosIndividualZ
-            };
-        });
-
-        return destinos;
-    }
-
     // Color del perfil de Foundry del jugador o Master que hace la tirada.
     // Si no tiene color configurado, se elige uno estable a partir de su ID
     // para que el mismo usuario conserve siempre el mismo tono.
@@ -494,10 +504,10 @@ class Dice3DManager {
         };
     }
 
-    procesarNuevaTirada(resultados, propietarioId, desvioX = null, desvioZ = null, idsDados = null, esLocal = true, colorFondo = null, colorNumero = null, anguloLanzamiento = null, posicionesDestino = null) {
+    procesarNuevaTirada(resultados, propietarioId, desvioX = null, desvioZ = null, idsDados = null, esLocal = true, colorFondo = null, colorNumero = null, anguloLanzamiento = null) {
         if (!Array.isArray(resultados) || !resultados.length) {
             debugLog("procesarNuevaTirada recibió resultados vacíos");
-            return { desvioGrupoX: 0, desvioGrupoZ: 0, idsDados: [], colorFondo: 0, colorNumero: 0, anguloLanzamiento: 0, posicionesDestino: [] };
+            return { desvioGrupoX: 0, desvioGrupoZ: 0, idsDados: [], colorFondo: 0, colorNumero: 0, anguloLanzamiento: 0 };
         }
 
         // Si nos pasan el color (porque venimos de un evento de red), lo
@@ -534,14 +544,6 @@ class Dice3DManager {
         // de forma coherente, como si vinieran lanzados desde una misma mano.
         const anguloLanzamientoFinal = anguloLanzamiento ?? (Math.random() * Math.PI * 2);
 
-        // Destinos finales ordenados de mayor a menor (izquierda -> derecha).
-        // Si vienen por red, se reutilizan para que la ordenación sea idéntica
-        // en todos los clientes.
-        const destinosFinales =
-            (Array.isArray(posicionesDestino) && posicionesDestino.length === resultados.length)
-                ? posicionesDestino
-                : this.calcularDestinosOrdenados(resultados, desvioGrupoX, desvioGrupoZ);
-
         const nuevaTirada = {
             id: foundry.utils.randomID(),
             color: colorFinal,
@@ -567,8 +569,7 @@ class Dice3DManager {
                 desvioGrupoZ,
                 diceId,
                 esLocal,
-                anguloLanzamientoFinal,
-                destinosFinales[index]
+                anguloLanzamientoFinal
             );
             nuevaTirada.diceMeshes.push(dadoMesh);
         });
@@ -582,8 +583,7 @@ class Dice3DManager {
             desvioGrupoZ,
             idsFinales,
             esLocal,
-            anguloLanzamientoFinal,
-            destinosFinales
+            anguloLanzamientoFinal
         });
 
         return {
@@ -592,12 +592,11 @@ class Dice3DManager {
             idsDados: idsFinales,
             colorFondo: colorFinal,
             colorNumero: colorNumeroFinal,
-            anguloLanzamiento: anguloLanzamientoFinal,
-            posicionesDestino: destinosFinales
+            anguloLanzamiento: anguloLanzamientoFinal
         };
     }
 
-    crearDadoD6Mesh(resultado, colorHex, colorNumeroHex, index, desvioGrupoX, desvioGrupoZ, diceId, esLocal, anguloLanzamiento, destino = null) {
+    crearDadoD6Mesh(resultado, colorHex, colorNumeroHex, index, desvioGrupoX, desvioGrupoZ, diceId, esLocal, anguloLanzamiento) {
         const geometry = new THREE.BoxGeometry(2, 2, 2);
         const colorCSS = `#${colorHex.toString(16).padStart(6, "0")}`;
         const colorNumeroCSS = `#${colorNumeroHex.toString(16).padStart(6, "0")}`;
@@ -623,40 +622,32 @@ class Dice3DManager {
         cube.userData.diceId = diceId;
         cube.userData.resultadoFinal = Number(resultado);
 
-        // Punto de REAGRUPACIÓN final: ordenado de mayor a menor resultado
-        // (izquierda -> derecha) y compartido por red.
-        const posXDestino = destino?.x ?? 0;
-        const posZDestino = destino?.z ?? 0;
-
-        // Punto de CAÍDA (donde la física hace que el dado aterrice y bote),
-        // basado en el orden original de la tirada y más centrado en la mesa.
+        // Punto de CAÍDA: la zona elegida para esta tirada (las mismas zonas de
+        // siempre) más una dispersión pequeña para que los dados no se apilen.
+        // No hay ordenación ni reagrupación final: cada dado se queda tal cual
+        // ha caído, donde lo deja la física.
         const dadosPorFila = 5;
         const columna = index % dadosPorFila;
         const fila = Math.floor(index / dadosPorFila);
 
-        const separacionX = 3.6;
-        const separacionZ = 3.6;
-
-        const localX = (columna - (dadosPorFila - 1) / 2) * separacionX;
-        const localZ = fila * separacionZ;
+        const localX = (columna - (dadosPorFila - 1) / 2) * 0.7;
+        const localZ = fila * 0.7;
 
         const dispersionCaidaX = (Math.random() * 3) - 1.5;
         const dispersionCaidaZ = (Math.random() * 2.4) - 1.2;
-        const posXCaida = (localX * 0.5) + dispersionCaidaX;
-        const posZCaida = (localZ * 0.5) + dispersionCaidaZ;
+        const posXCaida = desvioGrupoX + localX + dispersionCaidaX;
+        const posZCaida = desvioGrupoZ + localZ + dispersionCaidaZ;
 
-        cube.userData.posXDestino = posXDestino;
-        cube.userData.posZDestino = posZDestino;
         cube.userData.posXCaida = posXCaida;
         cube.userData.posZCaida = posZCaida;
         cube.userData.anguloLanzamiento = anguloLanzamiento;
 
-        // Posición inicial: desplazada respecto al punto de CAÍDA (no al
-        // destino final) en la dirección OPUESTA al ángulo de lanzamiento,
-        // con algo de variación individual para que no todos compartan
-        // exactamente el mismo punto de partida.
+        // Posición inicial: "aguas arriba" del punto de caída, en la dirección
+        // opuesta al ángulo de lanzamiento, con variación individual para que
+        // no todos salgan exactamente del mismo sitio.
         const distanciaOrigen = 7 + Math.random() * 3;
         const anguloIndividual = anguloLanzamiento + ((Math.random() * 0.5) - 0.25);
+        cube.userData.anguloIndividual = anguloIndividual;
         const origenX = posXCaida - Math.cos(anguloIndividual) * distanciaOrigen;
         const origenZ = posZCaida - Math.sin(anguloIndividual) * distanciaOrigen;
 
@@ -699,11 +690,18 @@ class Dice3DManager {
         body.position.set(mesh.position.x, mesh.position.y, mesh.position.z);
         body.quaternion.set(mesh.quaternion.x, mesh.quaternion.y, mesh.quaternion.z, mesh.quaternion.w);
 
-        // Velocidad inicial: empuje en la dirección del ángulo de lanzamiento
-        // de esta tirada (hacia el destino), más caída vertical y algo de
-        // variación individual para que no todos los dados caigan idénticos.
-        const angulo = mesh.userData.anguloLanzamiento ?? (Math.random() * Math.PI * 2);
-        const fuerzaHorizontal = 5 + Math.random() * 2.5;
+        // Velocidad inicial: empuje hacia el punto de caída de la zona elegida,
+        // calculado a partir de la distancia y del tiempo aproximado de caída
+        // (gravedad -55, velocidad vertical inicial -2). Así los dados aterrizan
+        // en la zona y se quedan ahí, sin deslizarse después hacia una rejilla.
+        const angulo = mesh.userData.anguloIndividual ?? mesh.userData.anguloLanzamiento ?? (Math.random() * Math.PI * 2);
+        const distanciaOrigen = Math.hypot(
+            (mesh.userData.posXCaida ?? 0) - mesh.position.x,
+            (mesh.userData.posZCaida ?? 0) - mesh.position.z
+        );
+        const alturaCaida = Math.max(1, mesh.position.y - 1);
+        const tiempoCaida = (-2 + Math.sqrt(4 + 2 * 55 * alturaCaida)) / 55;
+        const fuerzaHorizontal = Math.max(5, (distanciaOrigen - 1.5) / (tiempoCaida * 0.95));
 
         body.velocity.set(
             Math.cos(angulo) * fuerzaHorizontal,
@@ -955,58 +953,74 @@ class Dice3DManager {
         }
     }
 
+    // Orientación en la que el resultado queda mirando hacia la cámara con el
+    // número derecho (tanto al asentarse como al soltar tras arrastrar).
+    orientacionRecta(mesh) {
+        const objetivo = new THREE.Object3D();
+        this.orientarCaraSuperior(objetivo, mesh.userData.resultadoFinal);
+        return objetivo.quaternion.clone();
+    }
+
+    // Interpola suavemente la rotación (y opcionalmente la posición) de un dado.
+    // Un contador por mesh cancela animaciones anteriores si el dado se agarra
+    // de nuevo antes de que acaben.
+    animarHaciaQuaternion(mesh, quaternionFinal, duracionMs = 300, posicionFinal = null) {
+        const token = (mesh.userData._animacionId ?? 0) + 1;
+        mesh.userData._animacionId = token;
+
+        const rotacionInicial = mesh.quaternion.clone();
+        const posicionInicial = mesh.position.clone();
+        const inicioMs = performance.now();
+
+        const paso = () => {
+            if (mesh.userData._animacionId !== token) return;
+            const t = Math.min(1, (performance.now() - inicioMs) / duracionMs);
+            const tSuave = 1 - Math.pow(1 - t, 3); // ease-out cúbico
+
+            mesh.quaternion.slerpQuaternions(rotacionInicial, quaternionFinal, tSuave);
+            if (posicionFinal) {
+                mesh.position.lerpVectors(posicionInicial, posicionFinal, tSuave);
+            }
+            if (t < 1) {
+                requestAnimationFrame(paso);
+            } else {
+                mesh.quaternion.copy(quaternionFinal);
+                if (posicionFinal) mesh.position.copy(posicionFinal);
+            }
+        };
+        requestAnimationFrame(paso);
+    }
+
     // Aplica el giro final de ajuste hacia la orientación correcta y saca
     // el dado del sistema de física, dejándolo listo para ser arrastrado.
-    asentarDado(diceId, info, emitirPorRed) {
+    // La posición NO se cambia: el dado se queda exactamente donde ha caído.
+    asentarDado(diceId, info, emitirPorRed, posicionRed = null) {
         if (info.asentado) return;
         info.asentado = true;
+        this.dadosEnCaida.delete(diceId);
 
         if (info.body) {
             this.mundoFisico.removeBody(info.body);
         }
 
         const mesh = info.mesh;
-        const resultado = mesh.userData.resultadoFinal;
-        const destinoX = mesh.userData.posXDestino;
-        const destinoZ = mesh.userData.posZDestino;
+        if (posicionRed && Number.isFinite(posicionRed.x) && Number.isFinite(posicionRed.z)) {
+            mesh.position.x = posicionRed.x;
+            mesh.position.z = posicionRed.z;
+        }
 
-        // Pequeña animación de ajuste: en vez de saltar de golpe a la rotación
-        // final, interpolamos suavemente desde la rotación actual (la que tenía
-        // al detenerse la física) hasta la orientación correcta del resultado.
-        const rotacionInicial = mesh.quaternion.clone();
-
-        const meshObjetivo = new THREE.Object3D();
-        this.orientarCaraSuperior(meshObjetivo, resultado);
-        const rotacionFinal = meshObjetivo.quaternion.clone();
-
-        const posicionInicial = mesh.position.clone();
-        const posicionFinal = new THREE.Vector3(destinoX, 1, destinoZ);
-
-        const duracionMs = 750;
-        const inicioMs = performance.now();
-
-        const pasoAjuste = () => {
-            const ahora = performance.now();
-            const t = Math.min(1, (ahora - inicioMs) / duracionMs);
-            const tSuave = 1 - Math.pow(1 - t, 3); // ease-out cúbico
-
-            mesh.quaternion.slerpQuaternions(rotacionInicial, rotacionFinal, tSuave);
-            mesh.position.lerpVectors(posicionInicial, posicionFinal, tSuave);
-
-            if (t < 1) {
-                requestAnimationFrame(pasoAjuste);
-            } else {
-                mesh.position.copy(posicionFinal);
-                mesh.quaternion.copy(rotacionFinal);
-                this.dadosEnCaida.delete(diceId);
-            }
-        };
-        requestAnimationFrame(pasoAjuste);
+        // Solo ajustamos la altura a 1 y giramos suavemente hasta mostrar el
+        // resultado con el número derecho, manteniendo x/z intactos.
+        const rotacionFinal = this.orientacionRecta(mesh);
+        const posicionFinal = new THREE.Vector3(mesh.position.x, 1, mesh.position.z);
+        this.animarHaciaQuaternion(mesh, rotacionFinal, 750, posicionFinal);
 
         if (emitirPorRed) {
             game.socket.emit(SOCKET_NAME, {
                 action: "asentado",
-                diceId
+                diceId,
+                x: mesh.position.x,
+                z: mesh.position.z
             });
         }
     }
@@ -1021,12 +1035,12 @@ class Dice3DManager {
     }
 
     // Recibe la señal de que el cliente origen ya asentó el dado: en el
-    // receptor, simplemente disparamos la misma animación de ajuste final.
-    aplicarAsentadoRemoto(diceId) {
+    // receptor, disparamos la misma animación de ajuste final en su posición.
+    aplicarAsentadoRemoto(diceId, x, z) {
         const info = this.dadosEnCaida.get(diceId);
         if (!info || info.asentado) return;
 
-        this.asentarDado(diceId, info, false);
+        this.asentarDado(diceId, info, false, { x, z });
     }
 
     animate = () => {
@@ -1119,8 +1133,7 @@ Hooks.once("init", () => {
                 false, // esLocal: este cliente solo recibe, no simula la física
                 data.colorFondo ?? null,
                 data.colorNumero ?? null,
-                data.anguloLanzamiento ?? null,
-                data.posicionesDestino ?? null
+                data.anguloLanzamiento ?? null
             );
         }
 
@@ -1133,15 +1146,20 @@ Hooks.once("init", () => {
         }
 
         if (data.action === "asentado") {
-            globalDice3DManagerInstance.aplicarAsentadoRemoto(data.diceId);
+            globalDice3DManagerInstance.aplicarAsentadoRemoto(data.diceId, data.x, data.z);
         }
 
         if (data.action === "move") {
             globalDice3DManagerInstance.aplicarMovimientoRemoto(
                 data.diceId,
                 data.x,
-                data.z
+                data.z,
+                data.qx, data.qy, data.qz, data.qw
             );
+        }
+
+        if (data.action === "moveEnd") {
+            globalDice3DManagerInstance.aplicarFinMovimientoRemoto(data.diceId, data.x, data.z);
         }
 
         if (data.action === "clear") {
@@ -1170,7 +1188,7 @@ Hooks.once("init", () => {
             return;
         }
 
-        const { desvioGrupoX, desvioGrupoZ, idsDados, colorFondo, colorNumero, anguloLanzamiento, posicionesDestino } =
+        const { desvioGrupoX, desvioGrupoZ, idsDados, colorFondo, colorNumero, anguloLanzamiento } =
             globalDice3DManagerInstance.procesarNuevaTirada(
                 resultadosD6,
                 game.user.id
@@ -1185,8 +1203,7 @@ Hooks.once("init", () => {
             idsDados,
             colorFondo,
             colorNumero,
-            anguloLanzamiento,
-            posicionesDestino
+            anguloLanzamiento
         };
 
         debugLog("Emitiendo paquete de red", paqueteRed);

@@ -431,21 +431,84 @@ class Dice3DManager {
         return (rInt << 16) | (gInt << 8) | bInt;
     }
 
-    procesarNuevaTirada(resultados, propietarioId, desvioX = null, desvioZ = null, idsDados = null, esLocal = true, colorFondo = null, colorNumero = null, anguloLanzamiento = null) {
+    // Calcula las posiciones finales de una tirada ordenadas de mayor a menor
+    // resultado, de izquierda a derecha y por filas. Devuelve un array en el
+    // mismo orden que "resultados" (índice original -> {x, z}) para poder
+    // compartirlo por red y que todos los clientes coloquen igual los dados.
+    calcularDestinosOrdenados(resultados, desvioGrupoX, desvioGrupoZ) {
+        const orden = resultados
+            .map((valor, index) => ({ valor: Number(valor), index }))
+            .sort((a, b) => (b.valor - a.valor) || (a.index - b.index));
+
+        const dadosPorFila = 5;
+        const separacionX = 3.6;
+        const separacionZ = 3.6;
+        const destinos = new Array(resultados.length);
+
+        orden.forEach(({ index }, posicion) => {
+            const columna = posicion % dadosPorFila;
+            const fila = Math.floor(posicion / dadosPorFila);
+            const localX = (columna - (dadosPorFila - 1) / 2) * separacionX;
+            const localZ = fila * separacionZ;
+
+            const caosIndividualX = (Math.random() * 0.4) - 0.2;
+            const caosIndividualZ = (Math.random() * 0.4) - 0.2;
+
+            destinos[index] = {
+                x: localX + desvioGrupoX + caosIndividualX,
+                z: localZ + desvioGrupoZ + caosIndividualZ
+            };
+        });
+
+        return destinos;
+    }
+
+    // Color del perfil de Foundry del jugador o Master que hace la tirada.
+    // Si no tiene color configurado, se elige uno estable a partir de su ID
+    // para que el mismo usuario conserve siempre el mismo tono.
+    obtenerColorPorUsuario(propietarioId) {
+        const usuario = game.users?.get(propietarioId);
+        const colorBruto = usuario?.color;
+
+        if (colorBruto) {
+            const hex = String(colorBruto).replace(/^#/, "");
+            const expandido = hex.length === 3 ? hex.split("").map(c => c + c).join("") : hex;
+            const colorFondo = parseInt(expandido, 16);
+            if (Number.isFinite(colorFondo)) {
+                return {
+                    colorFondo,
+                    colorNumero: this.elegirColorNumeroPorContraste(colorFondo)
+                };
+            }
+        }
+
+        let hash = 0;
+        for (const carácter of String(propietarioId ?? "")) {
+            hash = (hash * 31 + carácter.charCodeAt(0)) >>> 0;
+        }
+        const elegido = this.PALETA_COLORES_DADOS[hash % this.PALETA_COLORES_DADOS.length];
+        const colorFondo = this.hslAHexInt(elegido.h, elegido.s, elegido.l);
+        return {
+            colorFondo,
+            colorNumero: this.elegirColorNumeroPorContraste(colorFondo)
+        };
+    }
+
+    procesarNuevaTirada(resultados, propietarioId, desvioX = null, desvioZ = null, idsDados = null, esLocal = true, colorFondo = null, colorNumero = null, anguloLanzamiento = null, posicionesDestino = null) {
         if (!Array.isArray(resultados) || !resultados.length) {
             debugLog("procesarNuevaTirada recibió resultados vacíos");
-            return { desvioGrupoX: 0, desvioGrupoZ: 0, idsDados: [], colorFondo: 0, colorNumero: 0, anguloLanzamiento: 0 };
+            return { desvioGrupoX: 0, desvioGrupoZ: 0, idsDados: [], colorFondo: 0, colorNumero: 0, anguloLanzamiento: 0, posicionesDestino: [] };
         }
 
         // Si nos pasan el color (porque venimos de un evento de red), lo
         // reutilizamos para que ambos clientes vean el mismo color y contraste.
-        // Si no, lo generamos aquí (somos el cliente que origina la tirada).
+        // Si no, usamos el color del perfil del jugador/Master en Foundry.
         let colorFinal, colorNumeroFinal;
         if (colorFondo != null && colorNumero != null) {
             colorFinal = colorFondo;
             colorNumeroFinal = colorNumero;
         } else {
-            const generado = this.generarColorAleatorioConContraste();
+            const generado = this.obtenerColorPorUsuario(propietarioId);
             colorFinal = generado.colorFondo;
             colorNumeroFinal = generado.colorNumero;
         }
@@ -470,6 +533,14 @@ class Dice3DManager {
         // compartido por todos los dados del grupo para que caigan en diagonal
         // de forma coherente, como si vinieran lanzados desde una misma mano.
         const anguloLanzamientoFinal = anguloLanzamiento ?? (Math.random() * Math.PI * 2);
+
+        // Destinos finales ordenados de mayor a menor (izquierda -> derecha).
+        // Si vienen por red, se reutilizan para que la ordenación sea idéntica
+        // en todos los clientes.
+        const destinosFinales =
+            (Array.isArray(posicionesDestino) && posicionesDestino.length === resultados.length)
+                ? posicionesDestino
+                : this.calcularDestinosOrdenados(resultados, desvioGrupoX, desvioGrupoZ);
 
         const nuevaTirada = {
             id: foundry.utils.randomID(),
@@ -496,7 +567,8 @@ class Dice3DManager {
                 desvioGrupoZ,
                 diceId,
                 esLocal,
-                anguloLanzamientoFinal
+                anguloLanzamientoFinal,
+                destinosFinales[index]
             );
             nuevaTirada.diceMeshes.push(dadoMesh);
         });
@@ -510,7 +582,8 @@ class Dice3DManager {
             desvioGrupoZ,
             idsFinales,
             esLocal,
-            anguloLanzamientoFinal
+            anguloLanzamientoFinal,
+            destinosFinales
         });
 
         return {
@@ -519,11 +592,12 @@ class Dice3DManager {
             idsDados: idsFinales,
             colorFondo: colorFinal,
             colorNumero: colorNumeroFinal,
-            anguloLanzamiento: anguloLanzamientoFinal
+            anguloLanzamiento: anguloLanzamientoFinal,
+            posicionesDestino: destinosFinales
         };
     }
 
-    crearDadoD6Mesh(resultado, colorHex, colorNumeroHex, index, desvioGrupoX, desvioGrupoZ, diceId, esLocal, anguloLanzamiento) {
+    crearDadoD6Mesh(resultado, colorHex, colorNumeroHex, index, desvioGrupoX, desvioGrupoZ, diceId, esLocal, anguloLanzamiento, destino = null) {
         const geometry = new THREE.BoxGeometry(2, 2, 2);
         const colorCSS = `#${colorHex.toString(16).padStart(6, "0")}`;
         const colorNumeroCSS = `#${colorNumeroHex.toString(16).padStart(6, "0")}`;
@@ -549,6 +623,13 @@ class Dice3DManager {
         cube.userData.diceId = diceId;
         cube.userData.resultadoFinal = Number(resultado);
 
+        // Punto de REAGRUPACIÓN final: ordenado de mayor a menor resultado
+        // (izquierda -> derecha) y compartido por red.
+        const posXDestino = destino?.x ?? 0;
+        const posZDestino = destino?.z ?? 0;
+
+        // Punto de CAÍDA (donde la física hace que el dado aterrice y bote),
+        // basado en el orden original de la tirada y más centrado en la mesa.
         const dadosPorFila = 5;
         const columna = index % dadosPorFila;
         const fila = Math.floor(index / dadosPorFila);
@@ -559,17 +640,6 @@ class Dice3DManager {
         const localX = (columna - (dadosPorFila - 1) / 2) * separacionX;
         const localZ = fila * separacionZ;
 
-        const caosIndividualX = (Math.random() * 0.4) - 0.2;
-        const caosIndividualZ = (Math.random() * 0.4) - 0.2;
-
-        // Punto de REAGRUPACIÓN final (la esquina/zona de la mesa donde el
-        // dado se desliza tras asentarse), usando la formación en grilla.
-        const posXDestino = localX + desvioGrupoX + caosIndividualX;
-        const posZDestino = localZ + desvioGrupoZ + caosIndividualZ;
-
-        // Punto de CAÍDA (donde la física hace que el dado aterrice y bote),
-        // mucho más centrado en la mesa que la zona de reagrupación final,
-        // con su propia formación en grilla y dispersión más pequeña.
         const dispersionCaidaX = (Math.random() * 3) - 1.5;
         const dispersionCaidaZ = (Math.random() * 2.4) - 1.2;
         const posXCaida = (localX * 0.5) + dispersionCaidaX;
@@ -693,6 +763,75 @@ class Dice3DManager {
         return entrada.angulo;
     }
 
+    // Ornamento grabado estilo Q-Workshop / Cthulhu: marco octogonal doble,
+    // tentáculos rizados en las esquinas y pequeños ojos arcanos en los
+    // puntos cardinales. Se dibuja solo en el borde, dejando el centro limpio
+    // para que el número sea siempre muy legible.
+    dibujarOrnamentoCthulhu(ctx, colorTinta) {
+        const centro = 128;
+        ctx.save();
+        ctx.strokeStyle = colorTinta;
+        ctx.fillStyle = colorTinta;
+        ctx.globalAlpha = 0.42;
+        ctx.lineCap = "round";
+        ctx.lineJoin = "round";
+
+        // Doble marco octogonal
+        for (const [radio, grosor] of [[112, 2.6], [102, 1.3]]) {
+            ctx.lineWidth = grosor;
+            ctx.beginPath();
+            for (let i = 0; i < 8; i++) {
+                const angulo = (Math.PI / 4) * i + Math.PI / 8;
+                const x = centro + Math.cos(angulo) * radio;
+                const y = centro + Math.sin(angulo) * radio;
+                if (i === 0) ctx.moveTo(x, y);
+                else ctx.lineTo(x, y);
+            }
+            ctx.closePath();
+            ctx.stroke();
+        }
+
+        // Tentáculos en las cuatro esquinas, rizándose hacia el interior
+        for (let i = 0; i < 4; i++) {
+            ctx.save();
+            ctx.translate(centro, centro);
+            ctx.rotate((Math.PI / 2) * i + Math.PI / 4);
+
+            ctx.lineWidth = 2.2;
+            ctx.beginPath();
+            ctx.moveTo(80, -80);
+            ctx.bezierCurveTo(62, -99, 34, -93, 40, -71);
+            ctx.bezierCurveTo(44, -56, 62, -63, 55, -75);
+            ctx.stroke();
+
+            ctx.beginPath();
+            ctx.arc(70, -86, 2.6, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.restore();
+        }
+
+        // Ojos arcanos en los cuatro puntos cardinales
+        for (let i = 0; i < 4; i++) {
+            ctx.save();
+            ctx.translate(centro, centro);
+            ctx.rotate((Math.PI / 2) * i);
+
+            ctx.lineWidth = 1.6;
+            ctx.beginPath();
+            ctx.moveTo(-11, -100);
+            ctx.quadraticCurveTo(0, -113, 11, -100);
+            ctx.quadraticCurveTo(0, -88, -11, -100);
+            ctx.stroke();
+
+            ctx.beginPath();
+            ctx.arc(0, -100, 2.4, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.restore();
+        }
+
+        ctx.restore();
+    }
+
     generarTexturaNumero(numero, colorFondo, anguloCompensacionGrados = 0, colorNumero = "#111111") {
         const canvas = document.createElement("canvas");
         canvas.width = 256;
@@ -701,6 +840,16 @@ class Dice3DManager {
         const ctx = canvas.getContext("2d");
         ctx.fillStyle = colorFondo;
         ctx.fillRect(0, 0, 256, 256);
+
+        // Bisel suave: oscurece solo los bordes, sin tocar el centro del número
+        const degradado = ctx.createRadialGradient(128, 128, 62, 128, 128, 181);
+        degradado.addColorStop(0, "rgba(0, 0, 0, 0)");
+        degradado.addColorStop(1, "rgba(0, 0, 0, 0.22)");
+        ctx.fillStyle = degradado;
+        ctx.fillRect(0, 0, 256, 256);
+
+        // Ornamento grabado alrededor, con tinta del mismo color del número
+        this.dibujarOrnamentoCthulhu(ctx, colorNumero);
 
         ctx.save();
         ctx.translate(128, 128);
@@ -970,7 +1119,8 @@ Hooks.once("init", () => {
                 false, // esLocal: este cliente solo recibe, no simula la física
                 data.colorFondo ?? null,
                 data.colorNumero ?? null,
-                data.anguloLanzamiento ?? null
+                data.anguloLanzamiento ?? null,
+                data.posicionesDestino ?? null
             );
         }
 
@@ -1020,7 +1170,7 @@ Hooks.once("init", () => {
             return;
         }
 
-        const { desvioGrupoX, desvioGrupoZ, idsDados, colorFondo, colorNumero, anguloLanzamiento } =
+        const { desvioGrupoX, desvioGrupoZ, idsDados, colorFondo, colorNumero, anguloLanzamiento, posicionesDestino } =
             globalDice3DManagerInstance.procesarNuevaTirada(
                 resultadosD6,
                 game.user.id
@@ -1035,7 +1185,8 @@ Hooks.once("init", () => {
             idsDados,
             colorFondo,
             colorNumero,
-            anguloLanzamiento
+            anguloLanzamiento,
+            posicionesDestino
         };
 
         debugLog("Emitiendo paquete de red", paqueteRed);

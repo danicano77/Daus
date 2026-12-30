@@ -1,0 +1,195 @@
+/**
+ * Estilos para el Sistema de Dados 3D Persistentes
+ */
+
+#daus-3d-canvas-container {
+    position: fixed;
+    top: 0;
+    left: 0;
+    width: 100vw;
+    height: 100vh;
+    
+    /* Capa intermedia: Por encima del lienzo del mapa (board), 
+       pero por debajo de la UI flotante de Foundry VTT */
+    z-index: 10; 
+    
+    /* CRÍTICO: El contenedor no bloquea los clics en el mapa de Foundry */
+    pointer-events: none; 
+    
+    overflow: hidden;
+    background: transparent;
+}
+
+#daus-3d-canvas-container canvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+    background: transparent;
+    
+    /* Hereda el comportamiento de no bloquear los clics */
+    pointer-events: none; 
+}
+
+/**
+ * Clase utilitaria para cuando el usuario está arrastrando un dado.
+ * Activaremos los eventos de puntero dinámicamente mediante JavaScript 
+ * solo en el Canvas cuando se detecte un click sobre un dado válido.
+ */
+#daus-3d-canvas-container.interactivo canvas {
+    pointer-events: auto;
+    cursor: grab;
+}
+
+#daus-3d-canvas-container.interactivo canvas:active {
+    cursor: grabbing;
+}
+
+/* Icona flotant de color ràpid dels daus del Master (només GM) */
+.daus-gm-color-widget {
+    position: fixed;
+    left: 8px;
+    top: 50%;
+    transform: translateY(-50%);
+    z-index: 10001;
+    pointer-events: auto;
+    font-family: inherit;
+}
+
+.daus-gm-color-boto {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    padding: 6px 5px;
+    border: 1px solid rgba(255, 255, 255, 0.35);
+    border-radius: 10px;
+    background: rgba(20, 20, 24, 0.85);
+    color: #f0f0f0;
+    cursor: pointer;
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.45);
+    backdrop-filter: blur(4px);
+    transition: transform 0.12s ease, box-shadow 0.12s ease;
+}
+
+.daus-gm-color-boto:hover {
+    transform: scale(1.06);
+    box-shadow: 0 3px 14px rgba(0, 0, 0, 0.6);
+}
+
+.daus-gm-color-boto i {
+    font-size: 0.75rem;
+    opacity: 0.85;
+}
+
+.daus-gm-color-mostra {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 30px;
+    height: 30px;
+    border-radius: 7px;
+    font-size: 1.05rem;
+    font-weight: bold;
+    border: 1px solid rgba(255, 255, 255, 0.45);
+    box-shadow: inset 0 0 6px rgba(0, 0, 0, 0.3);
+}
+
+.daus-gm-color-panell {
+    position: absolute;
+    left: 52px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 224px;
+    padding: 10px;
+    border-radius: 10px;
+    background: rgba(24, 24, 28, 0.96);
+    border: 1px solid rgba(255, 255, 255, 0.25);
+    box-shadow: 0 6px 24px rgba(0, 0, 0, 0.6);
+    color: #f0f0f0;
+    backdrop-filter: blur(6px);
+}
+
+.daus-gm-color-panell[hidden] {
+    display: none;
+}
+
+.daus-gm-color-titol {
+    font-size: 0.8rem;
+    font-weight: bold;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    margin-bottom: 8px;
+    color: #e6e6e6;
+}
+
+.daus-gm-color-grella {
+    display: grid;
+    grid-template-columns: repeat(7, 1fr);
+    gap: 5px;
+}
+
+.daus-swatch {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    aspect-ratio: 1;
+    border: 1px solid rgba(255, 255, 255, 0.3);
+    border-radius: 5px;
+    font-size: 0.7rem;
+    font-weight: bold;
+    cursor: pointer;
+    padding: 0;
+    transition: transform 0.1s ease;
+}
+
+.daus-swatch:hover {
+    transform: scale(1.15);
+    border-color: #fff;
+}
+
+.daus-swatch-perfil {
+    background: linear-gradient(135deg, #333 0%, #333 50%, #eee 50%, #eee 100%);
+    color: #222;
+    text-shadow: 0 0 2px #fff;
+}
+
+.daus-gm-color-peus {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-top: 9px;
+    padding-top: 8px;
+    border-top: 1px solid rgba(255, 255, 255, 0.18);
+    font-size: 0.78rem;
+}
+
+.daus-gm-color-peus label {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+}
+
+.daus-gm-color-peus input[type="color"] {
+    width: 32px;
+    height: 26px;
+    padding: 1px;
+    border: 1px solid rgba(255, 255, 255, 0.35);
+    border-radius: 5px;
+    background: transparent;
+    cursor: pointer;
+}
+
+.daus-gm-color-peus button {
+    border: 1px solid rgba(255, 255, 255, 0.3);
+    border-radius: 5px;
+    background: rgba(255, 255, 255, 0.1);
+    color: #eee;
+    padding: 2px 7px;
+    cursor: pointer;
+}
+
+.daus-gm-color-peus button:hover {
+    background: rgba(255, 255, 255, 0.22);
+}

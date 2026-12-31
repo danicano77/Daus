@@ -44,8 +44,8 @@
     cursor: grabbing;
 }
 
-/* Icona flotant de color ràpid dels daus del Master (només GM) */
-.daus-gm-color-widget {
+/* Icona flotant de color ràpid dels daus (Master i jugadors) */
+.daus-color-widget {
     position: fixed;
     left: 8px;
     top: 50%;
@@ -55,7 +55,7 @@
     font-family: inherit;
 }
 
-.daus-gm-color-boto {
+.daus-color-boto {
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -71,17 +71,17 @@
     transition: transform 0.12s ease, box-shadow 0.12s ease;
 }
 
-.daus-gm-color-boto:hover {
+.daus-color-boto:hover {
     transform: scale(1.06);
     box-shadow: 0 3px 14px rgba(0, 0, 0, 0.6);
 }
 
-.daus-gm-color-boto i {
+.daus-color-boto i {
     font-size: 0.75rem;
     opacity: 0.85;
 }
 
-.daus-gm-color-mostra {
+.daus-color-mostra {
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -94,7 +94,7 @@
     box-shadow: inset 0 0 6px rgba(0, 0, 0, 0.3);
 }
 
-.daus-gm-color-panell {
+.daus-color-panell {
     position: absolute;
     left: 52px;
     top: 50%;
@@ -109,11 +109,11 @@
     backdrop-filter: blur(6px);
 }
 
-.daus-gm-color-panell[hidden] {
+.daus-color-panell[hidden] {
     display: none;
 }
 
-.daus-gm-color-titol {
+.daus-color-titol {
     font-size: 0.8rem;
     font-weight: bold;
     text-transform: uppercase;
@@ -122,7 +122,7 @@
     color: #e6e6e6;
 }
 
-.daus-gm-color-grella {
+.daus-color-grella {
     display: grid;
     grid-template-columns: repeat(7, 1fr);
     gap: 5px;
@@ -154,7 +154,7 @@
     text-shadow: 0 0 2px #fff;
 }
 
-.daus-gm-color-peus {
+.daus-color-peus {
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -164,14 +164,14 @@
     font-size: 0.78rem;
 }
 
-.daus-gm-color-peus label {
+.daus-color-peus label {
     display: flex;
     align-items: center;
     gap: 6px;
     cursor: pointer;
 }
 
-.daus-gm-color-peus input[type="color"] {
+.daus-color-peus input[type="color"] {
     width: 32px;
     height: 26px;
     padding: 1px;
@@ -181,7 +181,7 @@
     cursor: pointer;
 }
 
-.daus-gm-color-peus button {
+.daus-color-peus button {
     border: 1px solid rgba(255, 255, 255, 0.3);
     border-radius: 5px;
     background: rgba(255, 255, 255, 0.1);
@@ -190,6 +190,6 @@
     cursor: pointer;
 }
 
-.daus-gm-color-peus button:hover {
+.daus-color-peus button:hover {
     background: rgba(255, 255, 255, 0.22);
 }

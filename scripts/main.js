@@ -1237,7 +1237,16 @@ class Dice3DManager {
 
                 if (velocidadLineal < this.UMBRAL_VELOCIDAD_ASENTADO &&
                     velocidadAngular < this.UMBRAL_ANGULAR_ASENTADO) {
-                    this.asentarDado(diceId, info, true);
+                    // Només l'assentem si una cara mira clarament amunt; si ha quedat
+                    // de cantó/escorat, deixem que la física l'acabi de tombar.
+                    let maximaY = -Infinity;
+                    for (let i = 0; i < 6; i++) {
+                        const y = this.NORMALES_CARAS[i].clone().applyQuaternion(info.mesh.quaternion).y;
+                        if (y > maximaY) maximaY = y;
+                    }
+                    if (maximaY > 0.92) {
+                        this.asentarDado(diceId, info, true);
+                    }
                 }
             }
             // Si no es local (cliente receptor), no hacemos nada aquí:
@@ -1303,7 +1312,7 @@ class Dice3DManager {
 
     // Orientación "derecha" para el dado: conserva la cara que ha quedado
     // mirando hacia arriba tras la caída (sin cambiar el número) y la coloca
-    // plana y vertical. Solo se usa al arrastrar, nunca al aterrizar.
+    // plana y vertical. Se usa al arrastrar i per calcular la correcció d'escora.
     orientacionRecta(mesh) {
         let caraArriba = 2;
         let maximaY = -Infinity;
@@ -1315,6 +1324,39 @@ class Dice3DManager {
             }
         }
         return this.quaternionCaraDerecha(mesh, caraArriba);
+    }
+
+    // Elimina la inclinació residual quan el dau s'assenta: gira el dau el mínim
+    // perquè la cara de dalt quedi perfectament plana, conservant el gir (yaw) i
+    // per tant la cara visible. Retorna { quaternion, inclinat }.
+    corregirInclinacioAssentament(mesh) {
+        let caraArriba = 2;
+        let maximaY = -Infinity;
+        for (let i = 0; i < 6; i++) {
+            const y = this.NORMALES_CARAS[i].clone().applyQuaternion(mesh.quaternion).y;
+            if (y > maximaY) {
+                maximaY = y;
+                caraArriba = i;
+            }
+        }
+
+        const normalMon = this.NORMALES_CARAS[caraArriba].clone().applyQuaternion(mesh.quaternion);
+        const objectiu = new THREE.Vector3(0, 1, 0);
+        const dot = THREE.MathUtils.clamp(normalMon.dot(objectiu), -1, 1);
+        const angle = Math.acos(dot);
+
+        if (angle < 0.005) {
+            return { quaternion: mesh.quaternion.clone(), inclinat: false, caraArriba };
+        }
+
+        const eix = new THREE.Vector3().crossVectors(normalMon, objectiu);
+        if (eix.lengthSq() < 1e-8) {
+            return { quaternion: mesh.quaternion.clone(), inclinat: false, caraArriba };
+        }
+        eix.normalize();
+        const correccio = new THREE.Quaternion().setFromAxisAngle(eix, angle);
+        const quaternionPlana = correccio.clone().multiply(mesh.quaternion.clone());
+        return { quaternion: quaternionPlana, inclinat: true, caraArriba };
     }
 
     // Interpola suavemente la rotación (y opcionalmente la posición) de un dado.
@@ -1347,9 +1389,10 @@ class Dice3DManager {
         requestAnimationFrame(paso);
     }
 
-    // Saca el dado del sistema de física sin tocar su posición ni su rotación:
-    // se queda exactamente como lo ha dejado la caída (incluido el posible
-    // lateral/inclinación). Solo al arrastrarlo se enderezará.
+    // Saca el dado del sistema de física. Si ha quedat una mica escorat, aplica
+    // una correcció mínima perquè la cara de dalt quedi perfectament plana (sense
+    // canviar quina cara mira amunt ni el gir horitzontal, així no "boten" els
+    // números). L'estat emès per socket ja porta la rotació corregida.
     asentarDado(diceId, info, emitirPorRed, estadoRed = null) {
         if (info.asentado) return;
         info.asentado = true;
@@ -1369,22 +1412,31 @@ class Dice3DManager {
             }
         }
 
+        // Correcció suau de l'escora residual: si el dau ha quedat tort, el
+        // deixem totalment de peu respectant la cara i l'orientació de la caiguda.
+        const { quaternion: qPlana, inclinat } = this.corregirInclinacioAssentament(mesh);
+        if (inclinat) {
+            this.animarHaciaQuaternion(mesh, qPlana, 140);
+        }
+
         // Red de seguridad: ningún dado asentado puede quedar fuera de pantalla.
         const dentro = this.limitarPuntoALaMesa(mesh.position.x, mesh.position.z);
         mesh.position.x = dentro.x;
         mesh.position.z = dentro.z;
 
         if (emitirPorRed) {
+            // Emetem l'estat ja corregit perquè tots els clients el vegin pla.
+            const qFinal = inclinat ? qPlana : mesh.quaternion;
             game.socket.emit(SOCKET_NAME, {
                 action: "asentado",
                 diceId,
                 x: mesh.position.x,
                 y: mesh.position.y,
                 z: mesh.position.z,
-                qx: mesh.quaternion.x,
-                qy: mesh.quaternion.y,
-                qz: mesh.quaternion.z,
-                qw: mesh.quaternion.w
+                qx: qFinal.x,
+                qy: qFinal.y,
+                qz: qFinal.z,
+                qw: qFinal.w
             });
         }
     }

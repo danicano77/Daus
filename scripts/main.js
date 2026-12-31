@@ -53,6 +53,7 @@ class Dice3DManager {
 
     init() {
         this.crearContenedor();
+        this.crearWidgetColorGM();
         this.crearEscena();
         this.crearMundoFisico();
         this.registrarEventos();
@@ -565,36 +566,24 @@ class Dice3DManager {
         return (rInt << 16) | (gInt << 8) | bInt;
     }
 
-    // Color personalizado que el Master puede elegir en los ajustes de Daus.
-    // Solo se aplica a las tiradas del propio Master; devuelve null si no hay
-    // color configurado o si quien lanza no es Master.
-    obtenerColorGMConfigurado() {
-        if (!game.user?.isGM) return null;
-        const guardado = game.settings?.get(MODULE_ID, "gmDiceColor");
-        if (!guardado) return null;
-        const hex = String(guardado).replace(/^#/, "");
-        const expandido = hex.length === 3 ? hex.split("").map(c => c + c).join("") : hex;
-        if (!/^[0-9a-fA-F]{6}$/.test(expandido)) return null;
-        return parseInt(expandido, 16);
+    // Normaliza un color hexadecimal (#RGB o #RRGGBB) a "#RRGGBB", o null.
+    normalizarHex(valor) {
+        const net = String(valor ?? "").trim().replace(/^#/, "");
+        const expandido = net.length === 3 ? net.split("").map(c => c + c).join("") : net;
+        return /^[0-9a-fA-F]{6}$/.test(expandido) ? `#${expandido.toLowerCase()}` : null;
     }
 
-    // Color del perfil de Foundry del jugador o Master que hace la tirada.
-    // Si el Master ha elegido un color propio en los ajustes, se usa ese en
-    // sus tiradas. Si no tiene color configurado, se elige uno estable a
-    // partir de su ID para que el mismo usuario conserve siempre el mismo tono.
-    obtenerColorPorUsuario(propietarioId) {
+    // Color rápido que el Master elige en pantalla (guardado en un ajuste
+    // oculto para que persista entre sesiones). "" = usar el color del perfil.
+    obtenerColorGMConfigurado() {
+        if (!game.user?.isGM) return null;
+        return this.normalizarHex(game.settings?.get(MODULE_ID, "gmDiceColor"));
+    }
+
+    // Color del perfil de Foundry del jugador o Master, sin tener en cuenta
+    // el color rápido del Master. Si no tiene color, se deriva uno estable de su ID.
+    obtenerColorPerfil(propietarioId) {
         const usuario = game.users?.get(propietarioId);
-
-        if (game.user?.isGM && usuario?.isGM) {
-            const colorGM = this.obtenerColorGMConfigurado();
-            if (colorGM != null) {
-                return {
-                    colorFondo: colorGM,
-                    colorNumero: this.elegirColorNumeroPorContraste(colorGM)
-                };
-            }
-        }
-
         const colorBruto = usuario?.color;
 
         if (colorBruto) {
@@ -619,6 +608,155 @@ class Dice3DManager {
             colorFondo,
             colorNumero: this.elegirColorNumeroPorContraste(colorFondo)
         };
+    }
+
+    // Color de las tiradas de un usuario: el color rápido del Master si lo ha
+    // elegido, o en su defecto el color de su perfil en Foundry.
+    obtenerColorPorUsuario(propietarioId) {
+        const usuario = game.users?.get(propietarioId);
+
+        if (game.user?.isGM && usuario?.isGM) {
+            const hexGM = this.obtenerColorGMConfigurado();
+            if (hexGM) {
+                const colorFondo = parseInt(hexGM.slice(1), 16);
+                return {
+                    colorFondo,
+                    colorNumero: this.elegirColorNumeroPorContraste(colorFondo)
+                };
+            }
+        }
+
+        return this.obtenerColorPerfil(propietarioId);
+    }
+
+    // Icona flotantvisible només per al Master: obre una paleta compacta per
+    // canviar el color dels seus daus en dos clics, sense obrir Configuració.
+    crearWidgetColorGM() {
+        document.getElementById("daus-gm-color-widget")?.remove();
+        if (!game.user?.isGM) return;
+
+        const swatches = this.PALETA_COLORES_DADOS.map(c => {
+            const hex = `#${this.hslAHexInt(c.h, c.s, c.l).toString(16).padStart(6, "0")}`;
+            const numero = this.elegirColorNumeroPorContraste(parseInt(hex.slice(1), 16));
+            const cssNumero = `#${numero.toString(16).padStart(6, "0")}`;
+            return `<button type="button" class="daus-swatch" data-color="${hex}" title="${c.nombre}" style="background:${hex};color:${cssNumero}">6</button>`;
+        }).join("");
+
+        const widget = document.createElement("div");
+        widget.id = "daus-gm-color-widget";
+        widget.className = "daus-gm-color-widget";
+        widget.innerHTML = `
+            <button type="button" class="daus-gm-color-boto" title="Color ràpid dels daus del Master" aria-label="Color ràpid dels daus del Master">
+                <span class="daus-gm-color-mostra" id="daus-gm-color-mostra">6</span>
+                <i class="fas fa-palette"></i>
+            </button>
+            <div class="daus-gm-color-panell" id="daus-gm-color-panell" hidden>
+                <div class="daus-gm-color-titol">Color dels daus del Master</div>
+                <div class="daus-gm-color-grella">
+                    <button type="button" class="daus-swatch daus-swatch-perfil" data-color="" title="Color del perfil de Foundry">★</button>
+                    ${swatches}
+                </div>
+                <div class="daus-gm-color-peus">
+                    <label title="Color personalitzat">Altre <input type="color" id="daus-gm-color-custom"></label>
+                    <button type="button" id="daus-gm-color-tancar" title="Tancar">✕</button>
+                </div>
+            </div>
+        `;
+        document.body.appendChild(widget);
+
+        const boto = widget.querySelector(".daus-gm-color-boto");
+        const panell = widget.querySelector("#daus-gm-color-panell");
+        const custom = widget.querySelector("#daus-gm-color-custom");
+
+        boto.addEventListener("click", (event) => {
+            event.stopPropagation();
+            panell.hidden = !panell.hidden;
+            if (!panell.hidden) this.actualitzarWidgetColorGM();
+        });
+
+        // Impideix que els clics del widget arribin al llenç de Foundry.
+        for (const tipus of ["pointerdown", "mousedown", "click"]) {
+            widget.addEventListener(tipus, event => event.stopPropagation());
+        }
+
+        panell.addEventListener("click", (event) => {
+            const swatch = event.target.closest(".daus-swatch");
+            if (swatch) {
+                this.canviarColorGMRapid(swatch.dataset.color || "");
+                panell.hidden = true;
+            } else if (event.target.closest("#daus-gm-color-tancar")) {
+                panell.hidden = true;
+            }
+        });
+
+        custom.addEventListener("input", () => this.canviarColorGMRapid(custom.value));
+        document.addEventListener("click", () => { panell.hidden = true; });
+
+        this.actualitzarWidgetColorGM();
+    }
+
+    actualitzarWidgetColorGM() {
+        const mostra = document.getElementById("daus-gm-color-mostra");
+        if (!mostra) return;
+        const { colorFondo, colorNumero } = this.obtenerColorPorUsuario(game.user?.id);
+        mostra.style.backgroundColor = `#${colorFondo.toString(16).padStart(6, "0")}`;
+        mostra.style.color = `#${colorNumero.toString(16).padStart(6, "0")}`;
+
+        const custom = document.getElementById("daus-gm-color-custom");
+        if (custom) custom.value = `#${colorFondo.toString(16).padStart(6, "0")}`;
+    }
+
+    async canviarColorGMRapid(color) {
+        if (!game.user?.isGM) return;
+        const valor = color ? this.normalizarHex(color) : "";
+        if (color && !valor) return;
+
+        await game.settings.set(MODULE_ID, "gmDiceColor", valor);
+        this.actualitzarWidgetColorGM();
+        this.aplicarColorDadosDelPropietari(game.user.id);
+        game.socket.emit(SOCKET_NAME, {
+            action: "gmColor",
+            gmId: game.user.id,
+            color: valor
+        });
+    }
+
+    // Recoloreja els daus ja presents a la taula d'un propietari, regenerant
+    // les 6 textures amb el color i contrast nous. "color" pot ser un #RRGGBB,
+    // "" (color del perfil) o undefined (resoldre per a aquest client).
+    aplicarColorDadosDelPropietari(propietarioId, color = undefined) {
+        let colorFondo, colorNumero;
+        const valid = color === undefined ? undefined : this.normalizarHex(color);
+        if (valid) {
+            colorFondo = parseInt(valid.slice(1), 16);
+            colorNumero = this.elegirColorNumeroPorContraste(colorFondo);
+        } else if (color === "") {
+            ({ colorFondo, colorNumero } = this.obtenerColorPerfil(propietarioId));
+        } else {
+            ({ colorFondo, colorNumero } = this.obtenerColorPorUsuario(propietarioId));
+        }
+
+        const cssFondo = `#${colorFondo.toString(16).padStart(6, "0")}`;
+        const cssNumero = `#${colorNumero.toString(16).padStart(6, "0")}`;
+
+        for (const tirada of this.tiradasActivas) {
+            if (String(tirada.propietarioId) !== String(propietarioId)) continue;
+            tirada.color = colorFondo;
+            for (const mesh of tirada.diceMeshes) {
+                const config = mesh.userData.configuracionCaras ?? [4, 3, 1, 6, 5, 2];
+                const resultado = mesh.userData.resultadoFinal;
+                mesh.material.forEach((mat, i) => {
+                    const textura = this.generarTexturaNumero(
+                        config[i], cssFondo,
+                        this.rotacionCompensacionPorCara(resultado, i),
+                        cssNumero
+                    );
+                    mat.map?.dispose();
+                    mat.map = textura;
+                    mat.needsUpdate = true;
+                });
+            }
+        }
     }
 
     procesarNuevaTirada(resultados, propietarioId, desvioX = null, desvioZ = null, idsDados = null, esLocal = true, colorFondo = null, colorNumero = null, anguloLanzamiento = null) {
@@ -744,6 +882,7 @@ class Dice3DManager {
         const cube = new THREE.Mesh(geometry, materialesCaras);
         cube.userData.diceId = diceId;
         cube.userData.resultadoFinal = Number(resultado);
+        cube.userData.configuracionCaras = configuracionCaras;
 
         // Punto de CAÍDA: la zona elegida para esta tirada (las mismas zonas de
         // siempre) más una dispersión pequeña para que los dados no se apilen.
@@ -1312,136 +1451,17 @@ function extraerResultadosD6(chatMessage) {
     return resultadosD6;
 }
 
-// Panel exclusivo del Master para elegir el color de sus propios dados.
-// Se abre desde Ajustes del módulo -> Daus ("Color dels daus del Master").
-class DausGMColorApplication extends foundry.applications.api.ApplicationV2 {
-    static DEFAULT_OPTIONS = {
-        id: "daus-gm-color",
-        classes: ["daus", "daus-gm-color-app"],
-        tag: "form",
-        window: {
-            title: "Daus · Color dels daus del Master",
-            icon: "fas fa-palette",
-            resizable: false
-        },
-        position: { width: 380 },
-        actions: {
-            guardar: DausGMColorApplication.guardar,
-            restablir: DausGMColorApplication.restablir
-        }
-    };
-
-    static colorActual() {
-        const guardado = game.settings?.get(MODULE_ID, "gmDiceColor") || "";
-        const hex = String(guardado).replace(/^#/, "");
-        const expandido = hex.length === 3 ? hex.split("").map(c => c + c).join("") : hex;
-        return /^[0-9a-fA-F]{6}$/.test(expandido) ? `#${expandido}` : "#8b1e3f";
-    }
-
-    static expandirHex(valor) {
-        const net = String(valor ?? "").trim().replace(/^#/, "");
-        const expandido = net.length === 3 ? net.split("").map(c => c + c).join("") : net;
-        return /^[0-9a-fA-F]{6}$/.test(expandido) ? `#${expandido}` : null;
-    }
-
-    constructor(...args) {
-        super(...args);
-        DausGMColorApplication._instancia = this;
-    }
-
-    static tancar() {
-        DausGMColorApplication._instancia?.close?.();
-    }
-
-    async _renderHTML() {
-        const color = DausGMColorApplication.colorActual();
-        return `
-            <div class="daus-gm-color-cos">
-                <p>Tria el color dels daus de les teves tirades. El número s'ajusta automàticament perquè sigui ben llegible i tots els jugadors veuran el mateix color.</p>
-                <div class="form-group">
-                    <label for="daus-gm-color-picker">Color</label>
-                    <div class="daus-color-fila">
-                        <input type="color" id="daus-gm-color-picker" name="color" value="${color}">
-                        <input type="text" id="daus-gm-color-hex" name="hex" value="${color}" maxlength="7" spellcheck="false">
-                        <span class="daus-vista-previa" id="daus-gm-color-previa" title="Vista prèvia">6</span>
-                    </div>
-                </div>
-                <footer class="sheet-footer flexrow">
-                    <button type="button" data-action="guardar"><i class="fas fa-save"></i> Desar</button>
-                    <button type="button" data-action="restablir"><i class="fas fa-undo"></i> Color del perfil</button>
-                </footer>
-            </div>
-        `;
-    }
-
-    _replaceHTML(result, content) {
-        content.innerHTML = result;
-        const picker = content.querySelector("#daus-gm-color-picker");
-        const hex = content.querySelector("#daus-gm-color-hex");
-        const previa = content.querySelector("#daus-gm-color-previa");
-
-        const actualitzarPrevia = (valor) => {
-            const valid = DausGMColorApplication.expandirHex(valor);
-            if (!valid) return;
-            previa.style.backgroundColor = valid;
-            const r = parseInt(valid.slice(1, 3), 16);
-            const g = parseInt(valid.slice(3, 5), 16);
-            const b = parseInt(valid.slice(5, 7), 16);
-            previa.style.color = (0.299 * r + 0.587 * g + 0.114 * b) / 255 > 0.55 ? "#111111" : "#f5f5f5";
-        };
-
-        picker.addEventListener("input", () => {
-            hex.value = picker.value;
-            actualitzarPrevia(picker.value);
-        });
-        hex.addEventListener("input", () => {
-            const valid = DausGMColorApplication.expandirHex(hex.value);
-            if (valid) {
-                picker.value = valid;
-                actualitzarPrevia(valid);
-            }
-        });
-        actualitzarPrevia(picker.value);
-    }
-
-    static async guardar(event, target) {
-        const form = target.closest("form");
-        const valid = DausGMColorApplication.expandirHex(form.querySelector("#daus-gm-color-hex").value);
-        if (!valid) {
-            ui.notifications?.warn("Introdueix un color hexadecimal vàlid (p. ex. #8b1e3f).");
-            return;
-        }
-        await game.settings.set(MODULE_ID, "gmDiceColor", valid);
-        DausGMColorApplication.tancar();
-    }
-
-    static async restablir() {
-        await game.settings.set(MODULE_ID, "gmDiceColor", "");
-        DausGMColorApplication.tancar();
-    }
-}
-
 Hooks.once("init", () => {
     debugLog("Hook init");
 
-    // Color personalitzat només per a les tirades del Master (scope "world":
-    // només el Master pot modificar-lo). El menú és restricted: true.
+    // Ajust ocult (sense entrada a Configuració): guarda el color ràpid que
+    // el Master tria amb la icona flotant, perquè persisteixi entre sesions.
     game.settings.register(MODULE_ID, "gmDiceColor", {
-        name: "Color dels daus del Master",
-        hint: "Color personalitzat per a les tirades del Master. Buit = color del perfil de Foundry.",
+        name: "Color ràpid dels daus del Master",
         scope: "world",
         config: false,
         type: String,
         default: ""
-    });
-
-    game.settings.registerMenu(MODULE_ID, "gmDiceColorMenu", {
-        name: "Color dels daus del Master",
-        label: "Triar color…",
-        hint: "Només el Master pot triar el color dels seus daus.",
-        icon: "fas fa-palette",
-        type: DausGMColorApplication,
-        restricted: true
     });
 
     game.socket.on(SOCKET_NAME, data => {
@@ -1498,6 +1518,12 @@ Hooks.once("init", () => {
                 data.diceId, data.x, data.z,
                 data.qx, data.qy, data.qz, data.qw
             );
+        }
+
+        if (data.action === "gmColor") {
+            if (String(data.gmId) === String(game.user?.id)) return;
+            if (!game.users?.get(data.gmId)?.isGM) return;
+            globalDice3DManagerInstance.aplicarColorDadosDelPropietari(data.gmId, data.color);
         }
 
         if (data.action === "clear") {
@@ -1559,12 +1585,14 @@ Hooks.once("ready", () => {
         test: (resultados = [1, 3, 6], propietarioId = game.user?.id) =>
             globalDice3DManagerInstance?.procesarNuevaTirada(resultados, propietarioId),
         clear: () => globalDice3DManagerInstance?.limpiarPantalla(),
-        obrirColorGM: () => game.user?.isGM ? new DausGMColorApplication().render(true) : null,
+        obrirColorGM: () => {
+            if (!game.user?.isGM) return;
+            const panell = document.getElementById("daus-gm-color-panell");
+            if (panell) panell.hidden = !panell.hidden;
+        },
         setGMColor: (hex) => {
-            if (!game.user?.isGM) return false;
-            const valid = DausGMColorApplication.expandirHex(hex);
-            if (!valid) return false;
-            game.settings.set(MODULE_ID, "gmDiceColor", valid);
+            if (!game.user?.isGM || (hex && !globalDice3DManagerInstance?.normalizarHex(hex))) return false;
+            globalDice3DManagerInstance?.canviarColorGMRapid(hex || "");
             return true;
         }
     };

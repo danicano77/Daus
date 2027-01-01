@@ -1237,16 +1237,17 @@ class Dice3DManager {
 
                 if (velocidadLineal < this.UMBRAL_VELOCIDAD_ASENTADO &&
                     velocidadAngular < this.UMBRAL_ANGULAR_ASENTADO) {
-                    // Només l'assentem si una cara mira clarament amunt; si ha quedat
-                    // de cantó/escorat, deixem que la física l'acabi de tombar.
-                    let maximaY = -Infinity;
-                    for (let i = 0; i < 6; i++) {
-                        const y = this.NORMALES_CARAS[i].clone().applyQuaternion(info.mesh.quaternion).y;
-                        if (y > maximaY) maximaY = y;
-                    }
-                    if (maximaY > 0.92) {
-                        this.asentarDado(diceId, info, true);
-                    }
+                    info._framesQuiet = (info._framesQuiet ?? 0) + 1;
+                } else {
+                    info._framesQuiet = 0;
+                }
+
+                // S'assenta quan porta una estona quiet. Això cobreix tant el cas
+                // normal (cara plana) com el cas "de cantó/punta" sobre la taula.
+                // La correcció d'asentarDado l'acaba de posar de peu sense canviar
+                // la cara que mira amunt.
+                if ((info._framesQuiet ?? 0) > 18) {
+                    this.asentarDado(diceId, info, true);
                 }
             }
             // Si no es local (cliente receptor), no hacemos nada aquí:
@@ -1392,7 +1393,8 @@ class Dice3DManager {
     // Saca el dado del sistema de física. Si ha quedat una mica escorat, aplica
     // una correcció mínima perquè la cara de dalt quedi perfectament plana (sense
     // canviar quina cara mira amunt ni el gir horitzontal, així no "boten" els
-    // números). L'estat emès per socket ja porta la rotació corregida.
+    // números). També l'asseu a l'alçada exacta del terra. L'estat emès per
+    // socket ja porta la rotació/posició corregides.
     asentarDado(diceId, info, emitirPorRed, estadoRed = null) {
         if (info.asentado) return;
         info.asentado = true;
@@ -1418,6 +1420,9 @@ class Dice3DManager {
         if (inclinat) {
             this.animarHaciaQuaternion(mesh, qPlana, 140);
         }
+
+        // Assegura que recolza ben pla sobre el terra (altura de cub 2x2x2).
+        mesh.position.y = 1;
 
         // Red de seguridad: ningún dado asentado puede quedar fuera de pantalla.
         const dentro = this.limitarPuntoALaMesa(mesh.position.x, mesh.position.z);

@@ -1242,10 +1242,10 @@ class Dice3DManager {
                     info._framesQuiet = 0;
                 }
 
-                // S'assenta quan porta una estona quiet. Això cobreix tant el cas
-                // normal (cara plana) com el cas "de cantó/punta" sobre la taula.
-                // La correcció d'asentarDado l'acaba de posar de peu sense canviar
-                // la cara que mira amunt.
+                // S'assenta quan porta una estona quiet. A l'aire la gravetat li
+                // dona velocitat, així que no s'hi activa; sí que cobreix un dau
+                // aturat de cantó/punta sobre la taula. La correcció d'asentarDado
+                // el deixa pla sense canviar la cara que mira amunt.
                 if ((info._framesQuiet ?? 0) > 18) {
                     this.asentarDado(diceId, info, true);
                 }
@@ -1422,7 +1422,8 @@ class Dice3DManager {
         }
 
         // Assegura que recolza ben pla sobre el terra (altura de cub 2x2x2).
-        mesh.position.y = 1;
+        // Només forcem y=1 si és a alçada de taula (evita enfonsar daus apilats).
+        if (mesh.position.y <= 2.2) mesh.position.y = 1;
 
         // Red de seguridad: ningún dado asentado puede quedar fuera de pantalla.
         const dentro = this.limitarPuntoALaMesa(mesh.position.x, mesh.position.z);

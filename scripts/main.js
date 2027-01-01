@@ -1241,12 +1241,24 @@ class Dice3DManager {
                 } else {
                     info._framesQuiet = 0;
                 }
+                info._framesVida = (info._framesVida ?? 0) + 1;
 
-                // S'assenta quan porta una estona quiet. A l'aire la gravetat li
-                // dona velocitat, així que no s'hi activa; sí que cobreix un dau
-                // aturat de cantó/punta sobre la taula. La correcció d'asentarDado
-                // el deixa pla sense canviar la cara que mira amunt.
-                if ((info._framesQuiet ?? 0) > 18) {
+                // Pla si una cara mira gairebé del tot amunt.
+                let maximaY = -Infinity;
+                for (let i = 0; i < 6; i++) {
+                    const y = this.NORMALES_CARAS[i].clone().applyQuaternion(info.mesh.quaternion).y;
+                    if (y > maximaY) maximaY = y;
+                }
+                const estaPla = maximaY > 0.985;
+                const aPropTaula = info.body.position.y <= 2.2;
+
+                // S'assenta quan porta quiet una estona. Si està a la taula però de
+                // cantó/punta (no pla), el deixem una mica més perquè la física provi
+                // de tombar-lo; si igualment s'hi queda, el forcem pla per timeout.
+                const quietPla = estaPla && (info._framesQuiet ?? 0) > 10;
+                const quietTaula = aPropTaula && (info._framesQuiet ?? 0) > 20;
+                const timeoutTaula = aPropTaula && (info._framesVida ?? 0) > 240 && velocidadLineal < 0.8;
+                if (quietPla || quietTaula || timeoutTaula) {
                     this.asentarDado(diceId, info, true);
                 }
             }
@@ -1414,21 +1426,23 @@ class Dice3DManager {
             }
         }
 
-        // Correcció suau de l'escora residual: si el dau ha quedat tort, el
-        // deixem totalment de peu respectant la cara i l'orientació de la caiguda.
-        const { quaternion: qPlana, inclinat } = this.corregirInclinacioAssentament(mesh);
-        if (inclinat) {
-            this.animarHaciaQuaternion(mesh, qPlana, 140);
-        }
-
-        // Assegura que recolza ben pla sobre el terra (altura de cub 2x2x2).
-        // Només forcem y=1 si és a alçada de taula (evita enfonsar daus apilats).
-        if (mesh.position.y <= 2.2) mesh.position.y = 1;
-
         // Red de seguridad: ningún dado asentado puede quedar fuera de pantalla.
         const dentro = this.limitarPuntoALaMesa(mesh.position.x, mesh.position.z);
         mesh.position.x = dentro.x;
         mesh.position.z = dentro.z;
+
+        // Correcció suau de l'escora residual: si el dau ha quedat tort, el
+        // deixem totalment de peu respectant la cara i l'orientació de la caiguda.
+        // També el baixem a y=1 si era a alçada de taula (cantó/punta).
+        const { quaternion: qPlana, inclinat } = this.corregirInclinacioAssentament(mesh);
+        const yFinal = (mesh.position.y <= 2.2) ? 1 : mesh.position.y;
+        const calBaixar = Math.abs(mesh.position.y - yFinal) > 0.01;
+        if (inclinat || calBaixar) {
+            const posFinal = new THREE.Vector3(mesh.position.x, yFinal, mesh.position.z);
+            this.animarHaciaQuaternion(mesh, qPlana, 140, posFinal);
+        } else {
+            mesh.position.y = yFinal;
+        }
 
         if (emitirPorRed) {
             // Emetem l'estat ja corregit perquè tots els clients el vegin pla.
